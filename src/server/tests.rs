@@ -7654,7 +7654,7 @@ async fn every_error_status_leaves_with_no_store() {
             }),
         )
         .route("/ok", get(|| async { "ok" }))
-        .layer(axum::middleware::from_fn(security_headers));
+        .layer(CommonHeaders);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });

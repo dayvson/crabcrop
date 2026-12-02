@@ -1048,6 +1048,8 @@ dependencies = [
  "siphasher",
  "tokio",
  "tokio-util",
+ "tower-layer",
+ "tower-service",
  "turbojpeg",
  "ureq",
  "webp",

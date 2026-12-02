@@ -20,6 +20,7 @@
 //! probes the source through the loader (headers only, no
 //! decode, no gates) and writes nothing anywhere.
 
+use std::convert::Infallible;
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -620,7 +621,7 @@ pub fn app(state: impl Into<Arc<AppState>>) -> Router {
         .fallback(unrouted_path)
         .method_not_allowed_fallback(method_not_allowed)
         .with_state(state.into())
-        .layer(axum::middleware::from_fn(security_headers))
+        .layer(CommonHeaders)
 }
 
 /// The image catch-all's PUT handler: a PUT there is
@@ -663,11 +664,67 @@ async fn method_not_allowed(headers: HeaderMap) -> Response {
     )
 }
 
-/// Headers applied to every response (audit PL-5, PL-6):
-/// `nosniff` everywhere, `no-store` on the system
-/// endpoints, whose contents are operational data, not
-/// cacheable content, and `no-store` on every error answer
-/// that does not already carry it.
+/// The layer that gives every response the headers
+/// [`add_common_headers`] adds (audit PL-5, PL-6). `Router::layer`
+/// wraps every route, the fallback and the method-not-allowed
+/// fallback in it, so it covers every route and the router's
+/// own answers (an unrouted method's `405`) in one place, and
+/// an error builder added later cannot miss it.
+///
+/// It is written by hand rather than with
+/// `axum::middleware::from_fn` (issue #799): its future is the
+/// inner service's, mapped by a function pointer, where
+/// `from_fn` clones and boxes the inner service and boxes two
+/// futures for every request.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::server) struct CommonHeaders;
+
+impl<S> tower_layer::Layer<S> for CommonHeaders {
+    type Service = WithCommonHeaders<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        WithCommonHeaders(inner)
+    }
+}
+
+/// A service wrapped in [`CommonHeaders`].
+#[derive(Clone, Debug)]
+pub(in crate::server) struct WithCommonHeaders<S>(S);
+
+/// What [`WithCommonHeaders`] does to its inner service's
+/// answer: [`add_common_headers`], for a system endpoint or not.
+type AddHeaders = fn(Result<Response, Infallible>) -> Result<Response, Infallible>;
+
+impl<S> tower_service::Service<axum::extract::Request> for WithCommonHeaders<S>
+where
+    S: tower_service::Service<axum::extract::Request, Response = Response, Error = Infallible>,
+{
+    type Response = Response;
+    type Error = Infallible;
+    type Future = futures_util::future::Map<S::Future, AddHeaders>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Infallible>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: axum::extract::Request) -> Self::Future {
+        let add: AddHeaders = if matches!(req.uri().path(), "/health" | "/metrics") {
+            |answer| answer.map(|response| add_common_headers(true, response))
+        } else {
+            |answer| answer.map(|response| add_common_headers(false, response))
+        };
+        futures_util::FutureExt::map(self.0.call(req), add)
+    }
+}
+
+/// The headers every response gets: `nosniff` everywhere,
+/// `no-store` on the system endpoints (`system`), whose
+/// contents are operational data, not cacheable content, and
+/// `no-store` on every error answer that does not already
+/// carry it.
 ///
 /// An error describes one request at one moment (a source
 /// not there yet, a gate that was full, a header that asked
@@ -676,16 +733,12 @@ async fn method_not_allowed(headers: HeaderMap) -> Response {
 /// default to an error, and some store one for seconds to
 /// an hour under a key that leaves out the request headers
 /// the answer depended on, so every viewer of the URL would
-/// get it. Setting it here covers every route and the
-/// router's own answers (an unrouted method's `405`) in one
-/// place, so an error builder added later cannot miss it.
-async fn security_headers(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let system = matches!(req.uri().path(), "/health" | "/metrics");
-    let mut response = next.run(req).await;
+/// get it.
+fn add_common_headers(system: bool, mut response: Response) -> Response {
     let error = response.status().is_client_error() || response.status().is_server_error();
     let headers = response.headers_mut();
     headers.insert(
-        "x-content-type-options",
+        header::X_CONTENT_TYPE_OPTIONS,
         axum::http::HeaderValue::from_static("nosniff"),
     );
     // Read only for an error (issue #641): a success keeps
