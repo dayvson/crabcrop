@@ -157,6 +157,44 @@ fn exif_orientations_5_and_7_hold_no_more_than_6_and_8() {
     }
 }
 
+/// EXIF orientation 4 swaps the rows of the decoded frame where
+/// they are, at any size, and 2 and 3 mirror or turn a frame
+/// under four million bytes where it is (issue #809): each
+/// holds the one frame orientation 1 holds, where a copy into a
+/// frame of its own held two. Orientations 2 and 3 on a larger
+/// frame still copy it, in bands over threads.
+#[test]
+fn mirrors_and_half_turns_hold_one_frame() {
+    let held = |(width, height): (u32, u32), orientation| {
+        let png = png_with_orientation(width, height, orientation);
+        render_peak(&png, "a.png", "64x0/filters:format(png)")
+    };
+    // 1600x1000 RGB, 4.8 MB, past the gate; 1000x800, 2.4 MB,
+    // under it.
+    for (size, in_place) in [((1600, 1000), &[4][..]), ((1000, 800), &[2, 3, 4][..])] {
+        let frame = (size.0 * size.1 * 3) as usize;
+        let upright = held(size, 1);
+        let peaks: Vec<_> = (2..=4).map(|orientation| held(size, orientation)).collect();
+        // Visible under `--nocapture`; captured in the gate.
+        eprintln!("orientation peaks for a {frame} byte frame: 1 {upright}, 2 to 4 {peaks:?}");
+        for (orientation, peak) in (2..=4).zip(peaks) {
+            if in_place.contains(&orientation) {
+                assert!(
+                    peak <= upright + frame / 4,
+                    "orientation {orientation} held {peak} bytes, orientation 1 {upright}, \
+                     for a frame of {frame}"
+                );
+            } else {
+                assert!(
+                    peak >= upright + frame / 2,
+                    "orientation {orientation} held {peak} bytes, orientation 1 {upright}: \
+                     the copy made no frame?"
+                );
+            }
+        }
+    }
+}
+
 /// `bytes`, an animated WebP, with its VP8X canvas declaring
 /// `width` x `height`: the frames stay where they are, as
 /// sub-rectangles of the larger canvas.

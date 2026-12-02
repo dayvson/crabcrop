@@ -289,10 +289,10 @@ pub(in crate::engine) fn apply_size_lent(
 /// `img` mirrored on the axes `size` flips.
 fn flipped(mut img: DynamicImage, size: &ImageSize) -> DynamicImage {
     if size.flip_horizontal {
-        img = crate::filters::fliph_fast(&img);
+        img = crate::filters::fliph_fast(img);
     }
     if size.flip_vertical {
-        img = crate::filters::flipv_fast(&img);
+        img = crate::filters::flipv_fast(img);
     }
     img
 }

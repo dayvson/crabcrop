@@ -1205,32 +1205,26 @@ fn jpeg_exif(bytes: &[u8]) -> Option<&[u8]> {
 }
 
 /// Apply the transform an EXIF orientation value prescribes.
-/// Values outside 1-8 leave the image untouched.
+/// Values outside 1-8 leave the image untouched. The mirrors
+/// are made where the frame is, the turns into a frame of their
+/// own, and 5 and 7 in one pass (issue #809), so the step holds
+/// two frames at most.
 pub(crate) fn apply_orientation(img: DynamicImage, orientation: u32) -> DynamicImage {
+    use crate::filters::{
+        fliph_fast, flipv_fast, rotate90_fast, rotate180_fast, rotate270_fast, transpose_fast,
+        transverse_fast,
+    };
     match orientation {
-        2 => crate::filters::fliph_fast(&img),
-        3 => crate::filters::rotate180_fast(&img),
-        4 => crate::filters::flipv_fast(&img),
+        2 => fliph_fast(img),
+        3 => rotate180_fast(img),
+        4 => flipv_fast(img),
         // Transpose and anti-transpose: a rotation plus a mirror.
-        5 => turned_and_mirrored(img, crate::filters::rotate90_fast),
-        6 => crate::filters::rotate90_fast(&img),
-        7 => turned_and_mirrored(img, crate::filters::rotate270_fast),
-        8 => crate::filters::rotate270_fast(&img),
+        5 => transpose_fast(img),
+        6 => rotate90_fast(img),
+        7 => transverse_fast(img),
+        8 => rotate270_fast(img),
         _ => img,
     }
-}
-
-/// `img` turned by `turn`, then mirrored left to right. The
-/// turn needs a frame of its own; the decoded frame is dropped
-/// once it is turned, and the turned one is mirrored where it
-/// is, so the step holds two frames at most, as a plain turn
-/// does, where turning and then mirroring into a third frame
-/// held three.
-fn turned_and_mirrored(img: DynamicImage, turn: fn(&DynamicImage) -> DynamicImage) -> DynamicImage {
-    let mut turned = turn(&img);
-    drop(img);
-    crate::filters::fliph_in_place(&mut turned);
-    turned
 }
 
 /// The largest raster the SVG path will produce per axis:

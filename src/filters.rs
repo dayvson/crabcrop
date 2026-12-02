@@ -482,11 +482,11 @@ pub fn apply_filters_within(
             PlainFilter::Rotate(degrees) => {
                 let normalized = fold_degrees(*degrees);
                 img = if normalized == 90.0 {
-                    rotate90_fast(&img)
+                    rotate90_fast(img)
                 } else if normalized == 180.0 {
-                    rotate180_fast(&img)
+                    rotate180_fast(img)
                 } else if normalized == 270.0 {
-                    rotate270_fast(&img)
+                    rotate270_fast(img)
                 } else if normalized == 0.0 {
                     img
                 } else {
@@ -501,8 +501,8 @@ pub fn apply_filters_within(
             PlainFilter::Pixelate(block) => img = pixelate(&img, *block),
             PlainFilter::Flip(direction) => {
                 img = match direction {
-                    crate::url::FlipDirection::Horizontal => fliph_fast(&img),
-                    crate::url::FlipDirection::Vertical => flipv_fast(&img),
+                    crate::url::FlipDirection::Horizontal => fliph_fast(img),
+                    crate::url::FlipDirection::Vertical => flipv_fast(img),
                 }
             }
             PlainFilter::Radius(radii) => img = rounded_corners(&img, *radii),
@@ -996,10 +996,12 @@ fn map_rgb_frame(img: DynamicImage, filter: FrameFilter) -> DynamicImage {
 // checked exhaustively over the RGB cube, outside the suite.
 // ----------------------------------------------------------------
 
-/// Below this frame size (in subpixels) the crate's
-/// permutation loops are cache-resident and beat a thread
-/// spawn plus a fresh destination buffer; the fast paths
-/// gate on it and fall back to the crate.
+/// From this frame size (in subpixels) up, the mirrors and
+/// the half and three-quarter turns copy the frame in bands
+/// over threads. Under it, a frame is cache-resident, a thread
+/// spawn costs more than it saves, and the frame is mirrored or
+/// turned half round where it is, or turned a quarter a block
+/// of rows at a time, on one thread (issue #809).
 const PERM_FAST_MIN_SUBPIXELS: usize = 4_000_000;
 
 fn blur_kernel_size(sigma: f32) -> u32 {
@@ -1755,6 +1757,28 @@ fn map_pixels_bands<const CH: usize>(
 }
 
 fn rot270_px<const CH: usize>(src: &[[u8; CH]], w: usize, h: usize, dst: &mut [[u8; CH]]) {
+    banded_back_turn::<CH, false>(src, w, h, dst);
+}
+
+/// Transverse, EXIF orientation 7, in bands over threads as
+/// [`rot270_px`] turns: output row `r` is input column
+/// `w - 1 - r` read bottom to top. For a frame past
+/// [`PERM_FAST_MIN_SUBPIXELS`]; a smaller one is turned a block
+/// of rows at a time ([`transverse_px`]).
+fn transverse_banded<const CH: usize>(src: &[[u8; CH]], w: usize, h: usize, dst: &mut [[u8; CH]]) {
+    banded_back_turn::<CH, true>(src, w, h, dst);
+}
+
+/// A quarter turn whose output row `r` is input column
+/// `w - 1 - r`, read down the input, or up it when `UP`: the
+/// output rows in bands over threads, each band a tile of 64
+/// output columns at a time.
+fn banded_back_turn<const CH: usize, const UP: bool>(
+    src: &[[u8; CH]],
+    w: usize,
+    h: usize,
+    dst: &mut [[u8; CH]],
+) {
     let br = perm_band_rows(w, w * h * CH);
     std::thread::scope(|s| {
         for (bi, band) in dst.chunks_mut(br * h).enumerate() {
@@ -1766,8 +1790,9 @@ fn rot270_px<const CH: usize>(src: &[[u8; CH]], w: usize, h: usize, dst: &mut [[
                     let t_end = (ty + tile).min(h);
                     for (ly, orow) in band.chunks_mut(h).enumerate() {
                         let c = w - 1 - (y0 + ly);
-                        for y in ty..t_end {
-                            orow[y] = src[y * w + c];
+                        for (out, y) in orow[ty..t_end].iter_mut().zip(ty..) {
+                            let row = if UP { h - 1 - y } else { y };
+                            *out = src[row * w + c];
                         }
                     }
                     ty = t_end;
@@ -1803,13 +1828,67 @@ thread_local! {
 fn rot90_px<const CH: usize>(src: &[[u8; CH]], w: usize, h: usize, dst: &mut [[u8; CH]]) {
     #[cfg(test)]
     ROT90_BLOCK_TURNS.with(|turns| turns.set(turns.get() + 1));
+    quarter_turn::<CH, true, false>(src, w, h, dst);
+}
+
+/// Rotate 270 degrees clockwise, a block of rows at a time as
+/// [`rot90_px`] turns: output row `r` is input column
+/// `w - 1 - r` read top to bottom. For a frame under
+/// [`PERM_FAST_MIN_SUBPIXELS`]; a larger one is turned in bands
+/// over threads ([`rot270_px`]).
+fn rot270_block<const CH: usize>(src: &[[u8; CH]], w: usize, h: usize, dst: &mut [[u8; CH]]) {
+    quarter_turn::<CH, false, true>(src, w, h, dst);
+}
+
+/// Transpose, EXIF orientation 5: output row `c` is input
+/// column `c` read top to bottom, the crate's `rotate90` then
+/// `fliph` in one pass (issue #809).
+fn transpose_px<const CH: usize>(src: &[[u8; CH]], w: usize, h: usize, dst: &mut [[u8; CH]]) {
+    quarter_turn::<CH, false, false>(src, w, h, dst);
+}
+
+/// Transverse, EXIF orientation 7: output row `r` is input
+/// column `w - 1 - r` read bottom to top, the crate's
+/// `rotate270` then `fliph` in one pass (issue #809). For a
+/// frame under [`PERM_FAST_MIN_SUBPIXELS`]; a larger one is
+/// turned in bands over threads ([`transverse_banded`]).
+fn transverse_px<const CH: usize>(src: &[[u8; CH]], w: usize, h: usize, dst: &mut [[u8; CH]]) {
+    quarter_turn::<CH, true, true>(src, w, h, dst);
+}
+
+/// A quarter turn of a `w` x `h` frame, with or without a
+/// mirror, a block of [`ROT90_BLOCK_ROWS`] output rows at a
+/// time (see [`rot90_px`]). Output row `r` is an input column:
+/// column `r`, or column `w - 1 - r` when `BACK`. It is read
+/// down the input, or up it when `UP`.
+fn quarter_turn<const CH: usize, const UP: bool, const BACK: bool>(
+    src: &[[u8; CH]],
+    w: usize,
+    h: usize,
+    dst: &mut [[u8; CH]],
+) {
     for (block, rows) in dst.chunks_mut(ROT90_BLOCK_ROWS * h).enumerate() {
-        let c = block * ROT90_BLOCK_ROWS;
         let n = rows.len() / h;
+        // The block's first input column, from the left.
+        let c = if BACK {
+            w - block * ROT90_BLOCK_ROWS - n
+        } else {
+            block * ROT90_BLOCK_ROWS
+        };
         for x in 0..h {
-            let run = &src[(h - 1 - x) * w + c..][..n];
-            for (k, px) in run.iter().enumerate() {
-                rows[k * h + x] = *px;
+            let y = if UP { h - 1 - x } else { x };
+            let run = &src[y * w + c..][..n];
+            // The block's rows in order either way: written in
+            // order, the stores keep the pace of the forward walk,
+            // which writing them last to first did not.
+            if BACK {
+                for (k, px) in run.iter().rev().enumerate() {
+                    rows[k * h + x] = *px;
+                }
+            } else {
+                for (k, px) in run.iter().enumerate() {
+                    rows[k * h + x] = *px;
+                }
             }
         }
     }
@@ -1851,28 +1930,6 @@ fn fliph_px<const CH: usize>(src: &[[u8; CH]], w: usize, h: usize, dst: &mut [[u
     });
 }
 
-fn flipv_px<const CH: usize>(src: &[[u8; CH]], w: usize, h: usize, dst: &mut [[u8; CH]]) {
-    let br = perm_band_rows(h, w * h * CH);
-    std::thread::scope(|s| {
-        let mut rest = dst;
-        let mut y0 = 0usize;
-        while !rest.is_empty() {
-            let take = (br * w).min(rest.len());
-            let (head, tail) = std::mem::take(&mut rest).split_at_mut(take);
-            let rows = take / w;
-            let src_rows = &src[(h - y0 - rows) * w..(h - y0) * w];
-            s.spawn(move || {
-                for r in 0..rows {
-                    head[r * w..(r + 1) * w]
-                        .copy_from_slice(&src_rows[(rows - 1 - r) * w..(rows - r) * w]);
-                }
-            });
-            y0 += rows;
-            rest = tail;
-        }
-    });
-}
-
 fn run_perm<const CH: usize>(
     raw: &[u8],
     w: usize,
@@ -1886,90 +1943,213 @@ fn run_perm<const CH: usize>(
     dst
 }
 
-macro_rules! perm_fn {
-    ($name:ident, $op:expr, $swap:expr, $fallback:ident) => {
-        pub(crate) fn $name(img: &DynamicImage) -> DynamicImage {
-            if (img.width() as usize)
-                * (img.height() as usize)
-                * (img.color().bytes_per_pixel() as usize)
-                < PERM_FAST_MIN_SUBPIXELS
-            {
-                return img.$fallback();
-            }
-            match img {
-                DynamicImage::ImageLuma8(i) => {
-                    let (w, h) = (i.width() as usize, i.height() as usize);
-                    let out = run_perm::<1>(i.as_raw(), w, h, $op);
-                    let (ow, oh) = if $swap { (h, w) } else { (w, h) };
-                    DynamicImage::ImageLuma8(
-                        image::GrayImage::from_raw(ow as u32, oh as u32, out).expect("perm size"),
-                    )
-                }
-                DynamicImage::ImageLumaA8(i) => {
-                    let (w, h) = (i.width() as usize, i.height() as usize);
-                    let out = run_perm::<2>(i.as_raw(), w, h, $op);
-                    let (ow, oh) = if $swap { (h, w) } else { (w, h) };
-                    DynamicImage::ImageLumaA8(
-                        image::GrayAlphaImage::from_raw(ow as u32, oh as u32, out)
-                            .expect("perm size"),
-                    )
-                }
-                DynamicImage::ImageRgb8(i) => {
-                    let (w, h) = (i.width() as usize, i.height() as usize);
-                    let out = run_perm::<3>(i.as_raw(), w, h, $op);
-                    let (ow, oh) = if $swap { (h, w) } else { (w, h) };
-                    DynamicImage::ImageRgb8(
-                        image::RgbImage::from_raw(ow as u32, oh as u32, out).expect("perm size"),
-                    )
-                }
-                DynamicImage::ImageRgba8(i) => {
-                    let (w, h) = (i.width() as usize, i.height() as usize);
-                    let out = run_perm::<4>(i.as_raw(), w, h, $op);
-                    let (ow, oh) = if $swap { (h, w) } else { (w, h) };
-                    DynamicImage::ImageRgba8(
-                        image::RgbaImage::from_raw(ow as u32, oh as u32, out).expect("perm size"),
-                    )
-                }
-                other => other.$fallback(),
-            }
-        }
-    };
+/// `$op` run over an 8-bit frame into a frame of its own, its
+/// sides swapped for a quarter turn, with the colour space the
+/// crate's own turns carry over. `None` for a layout the fast
+/// permutations do not take.
+macro_rules! permuted {
+    ($img:expr, $op:ident, $swap:expr) => {{
+        let img: &DynamicImage = $img;
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let (ow, oh) = if $swap { (h, w) } else { (w, h) };
+        let (ow, oh) = (ow as u32, oh as u32);
+        let out = match img {
+            DynamicImage::ImageLuma8(i) => Some(DynamicImage::ImageLuma8(
+                image::GrayImage::from_raw(ow, oh, run_perm::<1>(i.as_raw(), w, h, $op::<1>))
+                    .expect("perm size"),
+            )),
+            DynamicImage::ImageLumaA8(i) => Some(DynamicImage::ImageLumaA8(
+                image::GrayAlphaImage::from_raw(ow, oh, run_perm::<2>(i.as_raw(), w, h, $op::<2>))
+                    .expect("perm size"),
+            )),
+            DynamicImage::ImageRgb8(i) => Some(DynamicImage::ImageRgb8(
+                image::RgbImage::from_raw(ow, oh, run_perm::<3>(i.as_raw(), w, h, $op::<3>))
+                    .expect("perm size"),
+            )),
+            DynamicImage::ImageRgba8(i) => Some(DynamicImage::ImageRgba8(
+                image::RgbaImage::from_raw(ow, oh, run_perm::<4>(i.as_raw(), w, h, $op::<4>))
+                    .expect("perm size"),
+            )),
+            _ => None,
+        };
+        out.map(|mut out| {
+            let _ = out.set_color_space(img.color_space());
+            out
+        })
+    }};
 }
 
-perm_fn!(rotate90_fast, rot90_px, true, rotate90);
-perm_fn!(rotate270_fast, rot270_px, true, rotate270);
-perm_fn!(rotate180_fast, rot180_px, false, rotate180);
-perm_fn!(fliph_fast, fliph_px, false, fliph);
-perm_fn!(flipv_fast, flipv_px, false, flipv);
+/// `$body` run over the pixels of an 8-bit frame where they are,
+/// with the frame's width; false, and the frame untouched, for
+/// a layout the fast permutations do not take.
+macro_rules! in_place {
+    ($img:expr, $body:ident) => {{
+        let img: &mut DynamicImage = $img;
+        let width = img.width() as usize;
+        match img {
+            DynamicImage::ImageLuma8(i) => {
+                $body::<1>(i, width);
+                true
+            }
+            DynamicImage::ImageLumaA8(i) => {
+                $body::<2>(i, width);
+                true
+            }
+            DynamicImage::ImageRgb8(i) => {
+                $body::<3>(i, width);
+                true
+            }
+            DynamicImage::ImageRgba8(i) => {
+                $body::<4>(i, width);
+                true
+            }
+            _ => false,
+        }
+    }};
+}
+
+/// Whether `img` is under [`PERM_FAST_MIN_SUBPIXELS`].
+fn under_perm_gate(img: &DynamicImage) -> bool {
+    img.as_bytes().len() < PERM_FAST_MIN_SUBPIXELS
+}
+
+/// Rotate `img` 90 degrees clockwise: the crate's `rotate90`.
+/// An 8-bit frame of any size is turned a block of rows at a
+/// time ([`rot90_px`]; issues #648, #809), and other layouts
+/// take the crate's loop.
+pub(crate) fn rotate90_fast(img: DynamicImage) -> DynamicImage {
+    permuted!(&img, rot90_px, true).unwrap_or_else(|| img.rotate90())
+}
+
+/// Rotate `img` 270 degrees clockwise: the crate's `rotate270`.
+/// An 8-bit frame under [`PERM_FAST_MIN_SUBPIXELS`] is turned a
+/// block of rows at a time ([`rot270_block`]), a larger one in
+/// bands over threads ([`rot270_px`]), and other layouts take
+/// the crate's loop.
+pub(crate) fn rotate270_fast(img: DynamicImage) -> DynamicImage {
+    let turned = if under_perm_gate(&img) {
+        permuted!(&img, rot270_block, true)
+    } else {
+        permuted!(&img, rot270_px, true)
+    };
+    turned.unwrap_or_else(|| img.rotate270())
+}
+
+/// Rotate `img` 180 degrees: the crate's `rotate180`. An 8-bit
+/// frame under [`PERM_FAST_MIN_SUBPIXELS`] is turned where it
+/// is, its pixels reversed, a larger one copied in bands over
+/// threads ([`rot180_px`]), and other layouts take the crate's
+/// loop.
+pub(crate) fn rotate180_fast(mut img: DynamicImage) -> DynamicImage {
+    fn reverse<const CH: usize>(raw: &mut [u8], _width: usize) {
+        raw.as_chunks_mut::<CH>().0.reverse();
+    }
+    if under_perm_gate(&img) && in_place!(&mut img, reverse) {
+        return img;
+    }
+    permuted!(&img, rot180_px, false).unwrap_or_else(|| img.rotate180())
+}
+
+/// Mirror `img` left to right: the crate's `fliph`. An 8-bit
+/// frame under [`PERM_FAST_MIN_SUBPIXELS`] is mirrored where it
+/// is ([`fliph_in_place`]), a larger one copied in bands over
+/// threads ([`fliph_px`]), and other layouts take the crate's
+/// loop.
+pub(crate) fn fliph_fast(mut img: DynamicImage) -> DynamicImage {
+    if under_perm_gate(&img) && in_place!(&mut img, mirror_rows) {
+        return img;
+    }
+    permuted!(&img, fliph_px, false).unwrap_or_else(|| img.fliph())
+}
+
+/// Mirror `img` top to bottom where it is: the crate's `flipv`,
+/// with no second frame (issue #809). An 8-bit frame of any
+/// size swaps its rows, on one thread: a row is one copy, and
+/// the swaps run at the speed of memory. Other layouts take the
+/// crate's own in-place flip.
+pub(crate) fn flipv_fast(mut img: DynamicImage) -> DynamicImage {
+    fn swap_rows<const CH: usize>(raw: &mut [u8], width: usize) {
+        let row = width * CH;
+        if row == 0 {
+            return;
+        }
+        let rows = raw.len() / row;
+        let (top, rest) = raw.split_at_mut(rows / 2 * row);
+        // Past the middle row of an odd count, which stays.
+        let bottom = &mut rest[rows % 2 * row..];
+        for (a, b) in top
+            .chunks_exact_mut(row)
+            .zip(bottom.chunks_exact_mut(row).rev())
+        {
+            a.swap_with_slice(b);
+        }
+    }
+    if !in_place!(&mut img, swap_rows) {
+        img.apply_orientation(image::metadata::Orientation::FlipVertical);
+    }
+    img
+}
+
+/// Transpose `img`, EXIF orientation 5: the crate's `rotate90`
+/// then `fliph`. An 8-bit frame of any size in one pass, a
+/// block of rows at a time ([`transpose_px`]; issue #809).
+/// Another layout is turned by the crate's loop and mirrored
+/// where it is. Either way the step holds two frames at most.
+pub(crate) fn transpose_fast(img: DynamicImage) -> DynamicImage {
+    permuted!(&img, transpose_px, true).unwrap_or_else(|| {
+        let mut turned = img.rotate90();
+        drop(img);
+        fliph_in_place(&mut turned);
+        turned
+    })
+}
+
+/// Transverse `img`, EXIF orientation 7: the crate's `rotate270`
+/// then `fliph`, as [`transpose_fast`] makes orientation 5. An
+/// 8-bit frame is turned in one pass: under
+/// [`PERM_FAST_MIN_SUBPIXELS`] a block of rows at a time
+/// ([`transverse_px`]), past it in bands over threads
+/// ([`transverse_banded`]), as [`rotate270_fast`] turns.
+pub(crate) fn transverse_fast(img: DynamicImage) -> DynamicImage {
+    let turned = if under_perm_gate(&img) {
+        permuted!(&img, transverse_px, true)
+    } else {
+        permuted!(&img, transverse_banded, true)
+    };
+    turned.unwrap_or_else(|| {
+        let mut turned = img.rotate270();
+        drop(img);
+        fliph_in_place(&mut turned);
+        turned
+    })
+}
+
+/// Reverse each row's pixels of an 8-bit frame `width` pixels
+/// wide, in place: in bands over threads for a large frame, as
+/// [`fliph_px`] bands its copy.
+fn mirror_rows<const CH: usize>(raw: &mut [u8], width: usize) {
+    let px = raw.as_chunks_mut::<CH>().0;
+    let rows = px.len() / width.max(1);
+    let br = perm_band_rows(rows, px.len() * CH);
+    if br >= rows {
+        px.chunks_mut(width.max(1)).for_each(<[[u8; CH]]>::reverse);
+        return;
+    }
+    std::thread::scope(|s| {
+        for band in px.chunks_mut(br * width) {
+            s.spawn(move || band.chunks_mut(width).for_each(<[[u8; CH]]>::reverse));
+        }
+    });
+}
 
 /// Mirror `img` left to right where it is: the pixels
 /// [`fliph_fast`] writes, with no second frame. Each row's
-/// pixels are reversed in place, in bands over threads for a
-/// large frame as [`fliph_px`] bands its copy. A layout the
+/// pixels are reversed in place ([`mirror_rows`]). A layout the
 /// fast permutations do not take keeps the image crate's own
 /// in-place flip, which is exact for every layout.
-pub(crate) fn fliph_in_place(img: &mut DynamicImage) {
-    fn mirror_rows<const CH: usize>(raw: &mut [u8], width: usize) {
-        let px = raw.as_chunks_mut::<CH>().0;
-        let rows = px.len() / width.max(1);
-        let br = perm_band_rows(rows, px.len() * CH);
-        if br >= rows {
-            px.chunks_mut(width.max(1)).for_each(<[[u8; CH]]>::reverse);
-            return;
-        }
-        std::thread::scope(|s| {
-            for band in px.chunks_mut(br * width) {
-                s.spawn(move || band.chunks_mut(width).for_each(<[[u8; CH]]>::reverse));
-            }
-        });
-    }
-    let width = img.width() as usize;
-    match img {
-        DynamicImage::ImageLuma8(i) => mirror_rows::<1>(i, width),
-        DynamicImage::ImageLumaA8(i) => mirror_rows::<2>(i, width),
-        DynamicImage::ImageRgb8(i) => mirror_rows::<3>(i, width),
-        DynamicImage::ImageRgba8(i) => mirror_rows::<4>(i, width),
-        other => other.apply_orientation(image::metadata::Orientation::FlipHorizontal),
+fn fliph_in_place(img: &mut DynamicImage) {
+    if !in_place!(img, mirror_rows) {
+        img.apply_orientation(image::metadata::Orientation::FlipHorizontal);
     }
 }
 
