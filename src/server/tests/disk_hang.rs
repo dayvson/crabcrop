@@ -243,6 +243,138 @@ async fn requests_answer_while_every_disk_slot_is_held() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A tier state with a disk tier at `dir`, no shared tier, and
+/// a memory tier that keeps nothing, so every lookup of a key
+/// the disk holds reads the disk.
+fn disk_reads_state(dir: &std::path::Path) -> Arc<AppState> {
+    let mut state = tier_test_state(Some(dir), "http://127.0.0.1:9");
+    state.shared_store = None;
+    state.cache = Arc::new(Cache::new(0));
+    Arc::new(state)
+}
+
+/// The entry file a disk store at `dir` keeps `key` in.
+fn entry_file(dir: &std::path::Path, key: &str) -> std::path::PathBuf {
+    dir.join(format!("{}.bin", crate::storage::key_stem(key)))
+}
+
+/// Look `key` up with groups `c` and `budget` for the disk.
+async fn disk_lookup(
+    state: &Arc<AppState>,
+    key: &str,
+    budget: std::time::Duration,
+) -> Option<(CachedImage, &'static str)> {
+    let groups = ["c".to_string()];
+    let mut budget = DiskBudget::with(budget);
+    within(
+        STUCK_DISK_LIMIT,
+        "a disk lookup",
+        lookup_tiers_within(state, key, &groups, &mut budget, || true),
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_entry_the_page_cache_holds_is_served_while_every_disk_slot_is_held() {
+    // Issue #797: a copy the kernel holds whole is read on the
+    // request's task with no wait on the disk, so it takes no
+    // slot, and an entry read recently keeps serving while the
+    // disk is stuck. Before, the lookup waited for a slot until
+    // its budget ran out, and missed.
+    let dir = crate::test_support::scratch_dir("srv-cached-read");
+    let state = disk_reads_state(&dir);
+    let store = state.store.clone().unwrap();
+    let key = "40x24/example.com/i.png";
+    store.put(key, &tier_test_entry());
+    let held = DiskSlotsHeld::hold(&store, 32).await;
+    let found = disk_lookup(&state, key, std::time::Duration::from_millis(500)).await;
+    let (image, status) = found.expect("the entry was not served with every slot held");
+    assert_eq!(status, DISK_HIT);
+    assert_eq!(image.bytes, tier_test_entry().bytes);
+    assert_eq!(image.groups, ["c"]);
+    assert_eq!(store.ops_in_flight(), 32);
+    assert_eq!(store.known_groups(key).unwrap(), ["c"]);
+    drop(held);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_entry_the_page_cache_dropped_is_read_through_a_slot_with_the_same_bytes() {
+    // Issue #797: a copy the page cache does not hold is read
+    // on the blocking pool under a slot, as every disk read
+    // was before, and serves the same bytes.
+    let dir = crate::test_support::scratch_dir("srv-uncached-read");
+    let state = disk_reads_state(&dir);
+    let store = state.store.clone().unwrap();
+    let key = "40x24/example.com/i.png";
+    let entry = CachedImage {
+        bytes: bytes::Bytes::from(vec![7u8; 20_000]),
+        etag: crate::cache::etag_for_bytes(&[7u8; 20_000]),
+        ..tier_test_entry()
+    };
+    store.put(key, &entry);
+    let ms = std::time::Duration::from_millis;
+    let (cached, status) = disk_lookup(&state, key, ms(500)).await.unwrap();
+    assert_eq!(status, DISK_HIT);
+    // The hit taught the entry its group, which rewrites its
+    // file; once that lands, the file goes back to the disk and
+    // out of the page cache.
+    writes_settle(&state).await;
+    let file = std::fs::File::open(entry_file(&dir, key)).unwrap();
+    file.sync_all().unwrap();
+    rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed).unwrap();
+    let mut probe = [0u8; 1];
+    let evicted = rustix::io::preadv2(
+        &file,
+        &mut [std::io::IoSliceMut::new(&mut probe)],
+        0,
+        rustix::io::ReadWriteFlags::NOWAIT,
+    ) == Err(rustix::io::Errno::AGAIN);
+    if !evicted {
+        // tmpfs, for one, keeps its pages.
+        eprintln!("skipped: the filesystem kept the entry in the page cache");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let held = DiskSlotsHeld::hold(&store, 32).await;
+    assert!(
+        disk_lookup(&state, key, ms(300)).await.is_none(),
+        "the dropped entry was read without a slot"
+    );
+    drop(held);
+    let (read, status) = disk_lookup(&state, key, ms(5000)).await.unwrap();
+    assert_eq!(status, DISK_HIT);
+    assert_eq!(read.bytes, cached.bytes);
+    assert_eq!(read.bytes, entry.bytes);
+    assert_eq!(read.etag, entry.etag);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_corrupt_entry_the_page_cache_holds_is_removed() {
+    // Issue #797: a copy read with no wait that does not verify
+    // is read again through a slot, which removes it, as a
+    // corrupt copy always was: a miss, its record and its file
+    // gone.
+    let dir = crate::test_support::scratch_dir("srv-cached-corrupt");
+    let state = disk_reads_state(&dir);
+    let store = state.store.clone().unwrap();
+    let key = "40x24/example.com/i.png";
+    store.put(key, &tier_test_entry());
+    let path = entry_file(&dir, key);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&path, &bytes).unwrap();
+    let found = disk_lookup(&state, key, std::time::Duration::from_secs(5)).await;
+    assert!(found.is_none(), "a corrupt entry served");
+    assert!(!store.contains(key));
+    assert!(!path.exists(), "the corrupt entry's file stayed");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn purges_and_an_upload_overwrite_answer_while_the_disk_is_stuck() {
     // Issue #572: a purge, a group purge and the purge behind

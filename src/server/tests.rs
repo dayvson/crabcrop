@@ -9241,6 +9241,9 @@ async fn dropped_lookup_still_propagates_a_disk_hit_group_merge() {
     // Both persistent tiers hold the entry, group-free.
     store.put(key, &tier_test_entry());
     shared.put(key, &tier_test_entry()).await;
+    // Read through a slot: an entry the page cache holds is
+    // served in the first poll (issue #797).
+    store.set_uncached(true);
     // One poll starts the disk chain; the request is
     // then gone (issue #347). The merge, the shared
     // propagation, and the memory promotion still owe
