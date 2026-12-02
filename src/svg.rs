@@ -675,7 +675,11 @@ fn nested_cost(text: &str, depth: usize) -> Result<Option<expansion::Cost>, Stri
 /// rasters go to usvg's default handling, and a payload usvg
 /// would parse as a nested SVG is bounded and charged against
 /// `budget` first. A gzip-compressed (svgz) payload is not
-/// parsed at all: usvg inflates it with no size limit.
+/// parsed at all: usvg inflates it with no size limit. An
+/// animated WebP whose first frame the engine refuses for its
+/// size (`engine::check_webp_frame_sizes`) resolves to nothing,
+/// as a raster that does not decode draws nothing: resvg decodes
+/// that frame with image-webp, which would panic on it.
 fn nested_svg_resolver(budget: Arc<Mutex<NestedBudget>>) -> usvg::ImageHrefDataResolverFn<'static> {
     let default = usvg::ImageHrefResolver::default_data_resolver();
     Box::new(move |mime, data, options| {
@@ -687,6 +691,9 @@ fn nested_svg_resolver(budget: Arc<Mutex<NestedBudget>>) -> usvg::ImageHrefDataR
             _ => false,
         };
         if !svg {
+            if crate::engine::check_webp_frame_sizes(&data, 1).is_err() {
+                return None;
+            }
             return default(mime, data, options);
         }
         if data.starts_with(&[0x1f, 0x8b]) {
@@ -1181,6 +1188,42 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn an_embedded_webp_whose_first_frame_disagrees_with_its_size_draws_nothing() {
+        // resvg decodes an embedded WebP's first frame with
+        // image-webp, which panics on a lossy frame with alpha
+        // whose stream codes another size than its ANMF header
+        // states (`engine::check_webp_frame_sizes`). The
+        // resolver drops such a payload, as resvg drops any
+        // raster it cannot decode, and the document renders
+        // without it. The payload is the decode corpus seed: a
+        // 1x3 frame whose stream codes 2x3.
+        let seed = include_bytes!("../fuzz/corpus/decode/webp-anim-alpha-stream-wider");
+        let backdrop = "<rect width=\"10\" height=\"10\" fill=\"#22aa66\"/>";
+        let render = |body: &str| {
+            let svg = svg_document(&format!("{backdrop}{body}"));
+            prepare(svg.as_bytes()).unwrap().render(10, 10).unwrap()
+        };
+        let image = |mime: &str, payload: &[u8]| {
+            format!(
+                "<image href=\"data:{mime};base64,{}\" width=\"10\" height=\"10\"/>",
+                b64(payload)
+            )
+        };
+        let bare = render("");
+        for mime in ["image/webp", "text/plain"] {
+            assert_eq!(render(&image(mime, seed)), bare, "{mime}");
+        }
+        // The same file with the stream's width (at byte 94: the
+        // ANMF chunk at 44, its frame header, the 4-byte ALPH
+        // chunk, the VP8 chunk header, the frame tag and the
+        // start code) back at the frame's 1: it draws.
+        assert_eq!(seed[94..96], 2u16.to_le_bytes());
+        let mut fitting = seed.to_vec();
+        fitting[94..96].copy_from_slice(&1u16.to_le_bytes());
+        assert_ne!(render(&image("image/webp", &fitting)), bare);
     }
 
     #[test]

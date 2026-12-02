@@ -689,11 +689,18 @@ impl std::fmt::Debug for Frames {
 
 /// `decode_webp_frames` answers `bytes` exactly as the image
 /// crate's iterator does: the same frames, the same error, or
-/// the same panic. Returns that answer.
+/// the same panic, except for a file with a lossy frame with
+/// alpha whose stream codes another size than its header
+/// states, which it refuses whatever the iterator makes of it
+/// (see `check_webp_frame_sizes`). Returns its answer.
 fn assert_same_answer(what: &str, bytes: &[u8]) -> Outcome {
     let want = outcome(|| by_image_crate(bytes));
     let got = outcome(|| decode_webp_frames(bytes, None));
+    let refused_for_its_size = super::super::check_webp_frame_sizes(bytes, u32::MAX).err();
     match (&got, &want) {
+        (Outcome::Error(got), _) if refused_for_its_size.is_some() => {
+            assert_eq!(Some(got), refused_for_its_size.as_ref(), "{what}");
+        }
         (Outcome::Frames(got), Outcome::Frames(want)) => {
             assert_same_frames(what, got, want);
         }
@@ -701,7 +708,7 @@ fn assert_same_answer(what: &str, bytes: &[u8]) -> Outcome {
         (Outcome::Panic, Outcome::Panic) => {}
         _ => panic!("{what}: {got:?} where the image crate answers {want:?}"),
     }
-    want
+    got
 }
 
 /// Whether the walk hands `bytes` back to the image crate's
@@ -816,7 +823,11 @@ fn a_frame_outside_the_canvas_gets_the_image_crates_error() {
 fn a_bitstream_of_another_size_than_its_frame_gets_the_image_crates_answer() {
     // The ANMF header states one size and the bitstream codes
     // another, larger or smaller, for each kind of frame. The
-    // walk never composites such a frame.
+    // walk never composites such a frame. The lossy frame with
+    // alpha (frame 1) is refused before the image crate's
+    // iterator sees it, which panics on some of these (see
+    // `a_lossy_frame_with_alpha_of_another_size_is_refused`); the
+    // other two get its answer.
     for index in 0..3 {
         for (dw, dh) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1), (-3, -2)] {
             let mut frames = three_frames();
@@ -830,11 +841,175 @@ fn a_bitstream_of_another_size_than_its_frame_gets_the_image_crates_answer() {
             let bytes = animation(canvas, true, BACKGROUND, 0, &frames);
             let what = format!("frame {index} stated {dw:+},{dh:+} off its bitstream");
             assert!(falls_back(&bytes), "{what}");
+            if index == 1 {
+                let Err(EngineError::Decode(why)) = decode_webp_frames(&bytes, None) else {
+                    panic!("{what}: decoded");
+                };
+                assert!(why.contains("inconsistent image sizes"), "{what}: {why}");
+                continue;
+            }
             assert!(
                 !matches!(assert_same_answer(&what, &bytes), Outcome::Frames(_)),
                 "{what}: decoded"
             );
         }
+    }
+}
+
+/// A lossy frame with alpha's bitstream chunks (`ALPH`, then
+/// `VP8 `) with `width` by `height` written into the lossy
+/// stream's frame header in place of the size it codes. The
+/// rest of the stream is unchanged.
+fn with_coded_size(bitstream: &[u8], width: u16, height: u16) -> Vec<u8> {
+    assert_eq!(&bitstream[..4], b"ALPH");
+    let alph_size = u32::from_le_bytes(bitstream[4..8].try_into().unwrap()) as usize;
+    let lossy_at = 8 + alph_size + (alph_size & 1);
+    assert_eq!(&bitstream[lossy_at..lossy_at + 4], b"VP8 ");
+    // The chunk header, then the frame tag and the start code.
+    let size_at = lossy_at + 8 + 6;
+    let mut out = bitstream.to_vec();
+    out[size_at..size_at + 2].copy_from_slice(&width.to_le_bytes());
+    out[size_at + 2..size_at + 4].copy_from_slice(&height.to_le_bytes());
+    out
+}
+
+#[test]
+fn a_lossy_frame_with_alpha_of_another_size_is_refused() {
+    // The second frame's ANMF header states 21x17, and the lossy
+    // stream after its alpha plane states another size in its
+    // frame header. image-webp compares a stream's size with the
+    // ANMF header's for a lossy frame without alpha and for a
+    // lossless one, but not for this one: it decodes the stream
+    // at the size the stream states into a buffer of the size
+    // the header states, and its chroma upsampling panics where
+    // the two disagree. Such a frame is refused, with the error
+    // the same disagreement gets in a lossy frame without alpha,
+    // before the image crate's iterator sees it; the walk never
+    // decodes it (it hands the file back first).
+    let frames = three_frames();
+    assert_eq!((frames[1].width, frames[1].height), (21, 17));
+    let mut panicked = 0;
+    for (width, height) in [
+        (22, 17),
+        (20, 17),
+        (21, 18),
+        (21, 16),
+        (0, 17),
+        (21, 0),
+        (17, 21),
+        (1, 1),
+    ] {
+        let mut damaged = frames.clone();
+        damaged[1].bitstream = with_coded_size(&frames[1].bitstream, width, height);
+        let bytes = three_frame_file(&damaged);
+        let what = format!("a {width}x{height} stream in a 21x17 frame");
+        assert!(falls_back(&bytes), "{what}");
+        let Err(EngineError::Decode(why)) = decode_webp_frames(&bytes, None) else {
+            panic!("{what}: decoded");
+        };
+        assert_eq!(
+            why,
+            format!(
+                "WebP frame 2 states 21x17 and its lossy stream codes {width}x{height}: \
+                 inconsistent image sizes"
+            ),
+            "{what}"
+        );
+        if matches!(outcome(|| by_image_crate(&bytes)), Outcome::Panic) {
+            panicked += 1;
+        }
+        // The still decode reads the first frame alone, which is
+        // not this one: it decodes as before.
+        assert!(crate::engine::decode_image(&bytes).is_ok(), "{what}");
+        // The same frame on its own, first: the still decode and
+        // the upload check refuse it too.
+        let alone = TestFrame {
+            x: 0,
+            y: 0,
+            ..damaged[1].clone()
+        };
+        let bytes = animation((21, 17), true, BACKGROUND, 0, &[alone]);
+        for (path, result) in [
+            ("frames", decode_webp_frames(&bytes, None).map(|_| ())),
+            ("still", crate::engine::decode_image(&bytes).map(|_| ())),
+            ("upload", crate::engine::validate_source_image(&bytes)),
+        ] {
+            let Err(EngineError::Decode(why)) = result else {
+                panic!("{what}, alone, {path}: decoded");
+            };
+            assert!(
+                why.contains("frame 1 states 21x17"),
+                "{what}, alone, {path}: {why}"
+            );
+        }
+    }
+    // What the refusal stands in for: the image crate's iterator
+    // panics on most of these files.
+    assert!(panicked >= 4, "{panicked} of the files panicked image-webp");
+    // The size is written where the stream states its own: the
+    // stream of the frame's own size is the frame's stream.
+    assert_eq!(
+        with_coded_size(&frames[1].bitstream, 21, 17),
+        frames[1].bitstream
+    );
+}
+
+#[test]
+fn the_fuzz_seeds_of_a_lossy_frame_with_alpha_of_another_size_are_refused() {
+    // The nightly fuzz runs stopped in image-webp's chroma
+    // upsampling (`yuv.rs:147` in the decode target, `yuv.rs:230`
+    // in the render target). These seeds are small files that
+    // reach each place: a 3x3 animation
+    // of one 1x3 frame at the origin, with an uncompressed alpha
+    // plane and the 1x3 lossy stream of the `webp-anim-tiny` seed's
+    // last frame, whose frame header states 2x3 in one and 0x3 in
+    // the other. The image crate's iterator and its still decode
+    // panic on both; the engine refuses them.
+    let seeds: [(&[u8], &str); 2] = [
+        (
+            include_bytes!("../../../fuzz/corpus/decode/webp-anim-alpha-stream-wider"),
+            "2x3",
+        ),
+        (
+            include_bytes!("../../../fuzz/corpus/decode/webp-anim-alpha-stream-zero-width"),
+            "0x3",
+        ),
+    ];
+    for (bytes, coded) in seeds {
+        let what = format!("the {coded} seed");
+        assert!(
+            matches!(outcome(|| by_image_crate(bytes)), Outcome::Panic),
+            "{what}"
+        );
+        let still = std::panic::catch_unwind(|| {
+            image::load_from_memory_with_format(bytes, image::ImageFormat::WebP)
+        });
+        assert!(still.is_err(), "{what}: the image crate's still decode");
+        let want = format!(
+            "WebP frame 1 states 1x3 and its lossy stream codes {coded}: inconsistent image sizes"
+        );
+        for (path, result) in [
+            ("frames", decode_webp_frames(bytes, None).map(|_| ())),
+            ("still", crate::engine::decode_image(bytes).map(|_| ())),
+            ("upload", crate::engine::validate_source_image(bytes)),
+        ] {
+            assert_eq!(
+                result,
+                Err(EngineError::Decode(want.clone())),
+                "{what}, {path}"
+            );
+        }
+    }
+    // The render corpus carries the same two files.
+    for name in [
+        "webp-anim-alpha-stream-wider",
+        "webp-anim-alpha-stream-zero-width",
+    ] {
+        assert_eq!(
+            repo_file(&format!("fuzz/corpus/render/{name}")),
+            repo_file(&format!("fuzz/corpus/decode/{name}")),
+            "{name}"
+        );
     }
 }
 
@@ -1191,8 +1366,13 @@ fn damage_around_the_bitstreams_gets_the_image_crates_answer() {
     // chunk, each ANMF chunk's fields, every chunk name and
     // size, and the chunks between the frames. Whatever the
     // image crate's decoder makes of the damaged file (the
-    // frames, other frames, an error, in a few cases a panic)
-    // the walk makes the same of it. Two files of a few
+    // frames, other frames, an error) the walk makes the same
+    // of it. The one flip that made it panic (bit 1 of byte
+    // 265 of the tiny file, which turns a 1x3 frame with alpha
+    // into a 1x1 one) is a frame whose stream codes another
+    // size than its header states, which the engine refuses
+    // (see `assert_same_answer`), so none of these panics the
+    // engine. Two files of a few
     // hundred bytes that hold every kind of frame between
     // them get every bit of every such byte flipped. The
     // third, with chunks the walk steps over before and after
@@ -1224,7 +1404,8 @@ fn damage_around_the_bitstreams_gets_the_image_crates_answer() {
         }
     }
     assert_eq!(files, 1448 + 1456 + 197);
-    assert_eq!(files, frames + errors + panics);
+    assert_eq!(files, frames + errors);
+    assert_eq!(panics, 0);
     assert!(frames > 0 && errors > 0, "{frames} frames, {errors} errors");
 }
 

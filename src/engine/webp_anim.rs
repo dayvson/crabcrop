@@ -32,7 +32,11 @@
 //! Anything this module does not recognize ends the walk with
 //! [`Stop::Unsupported`], and the caller runs the image crate's
 //! decoder from the start, so an unusual or broken file gets the
-//! frames or the error it always got. That covers the container:
+//! frames or the error it always got, but for one shape image-webp
+//! panics on: a lossy frame with alpha whose stream codes another
+//! size than the frame states, refused as a decode error before
+//! the image crate's decoder runs ([`alpha_frame_of_another_size`]).
+//! That covers the container:
 //! every chunk name, size and field around the frames'
 //! compressed data, and a frame libwebp refuses. Damage inside
 //! the compressed data is a narrower promise, because two
@@ -194,6 +198,92 @@ pub(super) fn header(bytes: &[u8]) -> Option<Header> {
         first_anmf,
         short_vp8x: size < 10,
     })
+}
+
+/// A lossy frame with an alpha plane whose stream codes another
+/// size than its ANMF header states, found by
+/// [`alpha_frame_of_another_size`]: the frame's index, the size
+/// the header states and the size the stream codes.
+pub(super) struct SizeDisagreement {
+    pub(super) index: u32,
+    pub(super) stated: (u32, u32),
+    pub(super) coded: (u32, u32),
+}
+
+/// The first of an animated WebP's first `frames` frames that
+/// carries an `ALPH` chunk and a lossy stream coding another size
+/// than the frame's ANMF header states. `None` when there is no
+/// such frame among those image-webp would decode.
+///
+/// image-webp (0.2.4 and 0.2.5) refuses a lossy frame without
+/// alpha, and a lossless one, whose stream codes another size,
+/// but decodes a lossy frame with alpha into a buffer of the size
+/// the ANMF header states without comparing the two, and its
+/// chroma upsampling then runs past one buffer or the other and
+/// panics. Its frame iterator and its still decode of an
+/// animation's first frame (the image crate's, and resvg's for a
+/// WebP an SVG embeds) both reach that, so they are given no file
+/// this finds. The frames are found as image-webp's `read_frame`
+/// finds them, ending where it refuses one, since it decodes
+/// none past that: from the first ANMF chunk [`header`] finds,
+/// stepping by the unrounded chunk size, with the checks it makes
+/// on the ANMF header and the chunk sizes, and the chunk after the
+/// `ALPH` chunk read as the lossy stream whatever its name. The
+/// size is read from the stream's frame header, which image-webp
+/// reads before it decodes; a stream it cannot read a size from is
+/// one it refuses.
+pub(super) fn alpha_frame_of_another_size(bytes: &[u8], frames: u32) -> Option<SizeDisagreement> {
+    let header = header(bytes)?;
+    let mut at = header.first_anmf?;
+    for index in 0..header.frames.min(frames) {
+        let (fourcc, anmf_size, _) = chunk_header(bytes, at)?;
+        if &fourcc != b"ANMF" || anmf_size < 32 {
+            return None;
+        }
+        let body = at.checked_add(8)?;
+        let x = u24(bytes, body)? * 2;
+        let y = u24(bytes, body + 3)? * 2;
+        let stated = (u24(bytes, body + 6)? + 1, u24(bytes, body + 9)? + 1);
+        if stated.0 > 16384 || stated.1 > 16384 {
+            return None;
+        }
+        if x + stated.0 > header.width || y + stated.1 > header.height {
+            return None;
+        }
+        let (fourcc, size, rounded) = chunk_header(bytes, body + 16)?;
+        if rounded.checked_add(24)? > anmf_size {
+            return None;
+        }
+        if &fourcc == b"ALPH" {
+            if rounded.checked_add(32)? > anmf_size {
+                return None;
+            }
+            let lossy = (body + 24).checked_add(rounded)?;
+            let (_, lossy_size, _) = chunk_header(bytes, lossy)?;
+            if size.checked_add(lossy_size)?.checked_add(32)? > anmf_size || lossy_size < 10 {
+                return None;
+            }
+            let stream = bytes.get(lossy + 8..lossy + 18)?;
+            // A key frame (the frame tag's low bit clear) with the
+            // start code; image-webp refuses any other.
+            if stream[0] & 1 != 0 || stream[3..6] != [0x9d, 0x01, 0x2a] {
+                return None;
+            }
+            let side =
+                |at: usize| u32::from(u16::from_le_bytes([stream[at], stream[at + 1]]) & 0x3fff);
+            let coded = (side(6), side(8));
+            if coded != stated {
+                return Some(SizeDisagreement {
+                    index,
+                    stated,
+                    coded,
+                });
+            }
+        }
+        // image-webp steps by the unrounded size.
+        at = body.checked_add(anmf_size)?;
+    }
+    None
 }
 
 impl<'a> Animation<'a> {
