@@ -7829,6 +7829,40 @@ fn the_hinted_vary_names_accept_and_exactly_the_headers_the_hints_read() {
     assert_eq!(requested, read);
 }
 
+#[test]
+fn the_hint_header_names_are_the_hint_headers_in_their_order() {
+    // Issue #800: the readers look the hints up by names built
+    // once, which must be the headers `Vary` names.
+    let names: Vec<&str> = DPR_HINT_NAMES
+        .iter()
+        .chain(&WIDTH_HINT_NAMES)
+        .chain([&SAVE_DATA_NAME])
+        .map(axum::http::HeaderName::as_str)
+        .collect();
+    let headers: Vec<String> = DPR_HINT_HEADERS
+        .into_iter()
+        .chain(WIDTH_HINT_HEADERS)
+        .chain([SAVE_DATA_HEADER])
+        .map(str::to_ascii_lowercase)
+        .collect();
+    assert_eq!(names, headers);
+}
+
+#[test]
+fn generated_request_ids_are_16_lowercase_hex_digits_and_distinct() {
+    // Issue #800: a keyed hash of a counter, as the SHA-256 it
+    // replaced, in the same form.
+    let ids: std::collections::HashSet<String> =
+        (0..200_000).map(|_| generate_request_id()).collect();
+    assert_eq!(ids.len(), 200_000);
+    for id in &ids {
+        assert!(
+            id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{id}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn every_hint_header_in_vary_can_change_the_bytes() {
     // With hints on, each header the Vary names changes the

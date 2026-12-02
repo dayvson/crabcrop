@@ -686,6 +686,11 @@ impl SourcePolicy {
 /// The `CDN-Loop` request header field (RFC 8586).
 pub const CDN_LOOP: &str = "cdn-loop";
 
+/// [`CDN_LOOP`] as the header name the request's lookups use,
+/// built once (issue #800): a lookup by `&str` parses the name
+/// every time.
+static CDN_LOOP_NAME: header::HeaderName = header::HeaderName::from_static(CDN_LOOP);
+
 /// The pseudonym a crabcrop deployment's `CDN-Loop` entry
 /// opens with. Its `id` parameter tells deployments apart.
 const LOOP_PSEUDONYM: &str = "crabcrop";
@@ -773,7 +778,7 @@ impl LoopMark {
     /// request forwarded run over the entry its fetch appended,
     /// and this split cannot be led past that entry.
     pub fn is_carried_by(&self, headers: &header::HeaderMap) -> bool {
-        headers.get_all(CDN_LOOP).iter().any(|line| {
+        headers.get_all(&CDN_LOOP_NAME).iter().any(|line| {
             line.as_bytes()
                 .split(|&b| b == b',')
                 .any(|entry| self.names(entry))
@@ -823,7 +828,7 @@ impl LoopEntries {
     /// order, joined into one field.
     pub fn of(headers: &header::HeaderMap) -> Self {
         let mut joined = Vec::new();
-        for line in headers.get_all(CDN_LOOP) {
+        for line in headers.get_all(&CDN_LOOP_NAME) {
             let line = line.as_bytes().trim_ascii();
             if line.is_empty() {
                 continue;

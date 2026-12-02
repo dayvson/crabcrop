@@ -109,9 +109,9 @@ mod request;
 pub(in crate::server) use request::handle;
 #[cfg(test)]
 pub(in crate::server) use request::{
-    DPR_HINT_HEADERS, MAX_HINT_WIDTH, OwedRecord, SAVE_DATA_HEADER, VARY_WITH_HINTS,
-    VARY_WITHOUT_HINTS, WIDTH_HINT_HEADERS, cache_key_for, quantize_width, save_data_hint,
-    width_hint,
+    DPR_HINT_HEADERS, DPR_HINT_NAMES, MAX_HINT_WIDTH, OwedRecord, SAVE_DATA_HEADER, SAVE_DATA_NAME,
+    VARY_WITH_HINTS, VARY_WITHOUT_HINTS, WIDTH_HINT_HEADERS, WIDTH_HINT_NAMES, cache_key_for,
+    generate_request_id, quantize_width, save_data_hint, width_hint,
 };
 mod flight;
 #[cfg(test)]
