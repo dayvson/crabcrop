@@ -1035,6 +1035,114 @@ fn a_still_whose_stream_disagrees_with_its_canvas_is_refused_from_its_headers() 
 }
 
 #[test]
+fn a_still_with_an_anmf_chunk_is_checked_where_image_webp_reads_it() {
+    // A still (no animation flag) that carries an ANMF chunk.
+    // Past its checks of the still's own chunks, image-webp
+    // records the chunks two headers in the first ANMF chunk's
+    // frame data name, unless it has a chunk of that name, and
+    // decodes a `VP8L` stream recorded there in place of the
+    // still's `VP8 ` one: that stream's size is the one checked.
+    // It reads the second header where the first chunk's payload
+    // starts, so the name read there is the one that counts, and
+    // the chunk it records starts after the first chunk.
+    let frames = three_frames();
+    let lossless = &frames[2];
+    let (w, h) = (lossless.width, lossless.height);
+    let pixels = noise_pixels(&mut Rng(9), w, h, 0);
+    let lossy = encode_still(&pixels, w, h, Coding::Lossy, settings(75.0));
+    assert_eq!(
+        (&lossy[..4], &lossless.bitstream[..4]),
+        (&b"VP8 "[..], &b"VP8L"[..])
+    );
+    let wider = |stream: &[u8]| with_coded_size(stream, w as u16 + 1, h as u16);
+    let anmf = |chunks: &[&[u8]]| {
+        let mut payload = [
+            u24_le(0),
+            u24_le(0),
+            u24_le(w - 1),
+            u24_le(h - 1),
+            u24_le(10),
+        ]
+        .concat();
+        payload.push(0);
+        payload.extend(chunks.concat());
+        riff_chunk(b"ANMF", &payload)
+    };
+    // An unknown chunk whose payload is the header of a chunk
+    // named `name` with `stream`'s size, and `stream` renamed.
+    let named =
+        |name: &[u8; 4], stream: &[u8]| riff_chunk(b"ZZZZ", &[&name[..], &stream[4..8]].concat());
+    let renamed = |stream: &[u8]| [&b"ABCD"[..], &stream[4..]].concat();
+    let decodes = None;
+    let lossy_refused = Some((StreamKind::Lossy, (w + 1, h)));
+    let lossless_refused = Some((StreamKind::Lossless, (w + 1, h)));
+    let cases: [(&str, Vec<u8>, _); 6] = [
+        (
+            "a wider VP8, then a fitting VP8L in an ANMF",
+            [wider(&lossy), anmf(&[&lossless.bitstream])].concat(),
+            decodes,
+        ),
+        (
+            "a fitting VP8L in an ANMF, then a wider VP8",
+            [anmf(&[&lossless.bitstream]), wider(&lossy)].concat(),
+            decodes,
+        ),
+        (
+            "a fitting VP8, then a wider VP8L in an ANMF",
+            [lossy.clone(), anmf(&[&wider(&lossless.bitstream)])].concat(),
+            lossless_refused,
+        ),
+        (
+            "a wider VP8, then a fitting VP8L after an ALPH in an ANMF",
+            [
+                wider(&lossy),
+                anmf(&[&riff_chunk(b"ALPH", &[0; 4]), &lossless.bitstream]),
+            ]
+            .concat(),
+            lossy_refused,
+        ),
+        (
+            "a wider VP8, and a VP8L named in the first chunk's payload",
+            [
+                wider(&lossy),
+                anmf(&[
+                    &named(b"VP8L", &lossless.bitstream),
+                    &renamed(&lossless.bitstream),
+                ]),
+            ]
+            .concat(),
+            decodes,
+        ),
+        (
+            "a wider VP8, and a VP8L after a first chunk that names another",
+            [
+                wider(&lossy),
+                anmf(&[&named(b"ABCD", &lossless.bitstream), &lossless.bitstream]),
+            ]
+            .concat(),
+            lossy_refused,
+        ),
+    ];
+    for (what, chunks, refused) in cases {
+        let bytes = vp8x_still((w, h), false, &chunks);
+        let walk = frame_of_another_size(&bytes, 1).map(|frame| (frame.kind, frame.coded));
+        assert_eq!(walk, refused, "{what}");
+        let image_crate = image::load_from_memory_with_format(&bytes, image::ImageFormat::WebP);
+        assert_eq!(
+            image_crate.is_ok(),
+            refused.is_none(),
+            "{what}: {image_crate:?}"
+        );
+        if let Ok(want) = image_crate {
+            // libwebp refuses the wider VP8 and the image crate
+            // decodes the file, as it always did.
+            let got = crate::engine::decode_image(&bytes).expect(what);
+            assert_eq!(got.to_rgba8(), want.to_rgba8(), "{what}");
+        }
+    }
+}
+
+#[test]
 fn a_lossy_frame_with_alpha_of_another_size_is_refused() {
     // The second frame's ANMF header states 21x17, and the lossy
     // stream after its alpha plane states another size in its

@@ -677,9 +677,11 @@ fn nested_cost(text: &str, depth: usize) -> Result<Option<expansion::Cost>, Stri
 /// `budget` first. A gzip-compressed (svgz) payload is not
 /// parsed at all: usvg inflates it with no size limit. A WebP
 /// whose image, or an animation's first frame, the engine refuses
-/// for its size (`engine::check_webp_frame_sizes`) resolves to
-/// nothing, as a raster that does not decode draws nothing: resvg
-/// decodes it with image-webp, which refuses it or panics on it.
+/// for its size (`engine::check_webp_frame_sizes`) resolves to its
+/// VP8X chunk alone ([`webp_headers_alone`]): it keeps its place
+/// and size and draws nothing, as a raster that does not decode
+/// draws nothing, where resvg would decode it with image-webp,
+/// which refuses it, panics on it, or decodes it at another size.
 fn nested_svg_resolver(budget: Arc<Mutex<NestedBudget>>) -> usvg::ImageHrefDataResolverFn<'static> {
     let default = usvg::ImageHrefResolver::default_data_resolver();
     Box::new(move |mime, data, options| {
@@ -692,7 +694,8 @@ fn nested_svg_resolver(budget: Arc<Mutex<NestedBudget>>) -> usvg::ImageHrefDataR
         };
         if !svg {
             if crate::engine::check_webp_frame_sizes(&data, 1).is_err() {
-                return None;
+                let headers = webp_headers_alone(&data)?;
+                return default(mime, Arc::new(headers), options);
             }
             return default(mime, data, options);
         }
@@ -720,6 +723,21 @@ fn nested_svg_resolver(budget: Arc<Mutex<NestedBudget>>) -> usvg::ImageHrefDataR
         lock().depth = depth;
         tree.ok().map(usvg::ImageKind::SVG)
     })
+}
+
+/// A WebP of `data`'s VP8X chunk alone: the RIFF header and a
+/// VP8X chunk with `data`'s flags and canvas, and no other chunk.
+/// usvg reads the same size from it as from `data`, so the image
+/// keeps its place in the tree, its bounding box and its charge
+/// against the decode budget, and resvg's image-webp refuses it
+/// as it opens it, for the image or the chunks its flags name,
+/// without reading any image data. `None` for a payload too short
+/// to hold the chunk's fields, which the size check never refuses.
+fn webp_headers_alone(data: &[u8]) -> Option<Vec<u8>> {
+    let fields = data.get(20..30)?;
+    let mut headers = b"RIFF\x16\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
+    headers.extend_from_slice(fields);
+    Some(headers)
 }
 
 /// The raster signatures usvg's sniffing recognizes in a
@@ -1196,10 +1214,11 @@ mod tests {
         // image-webp, which panics on a lossy frame with alpha
         // whose stream codes another size than its ANMF header
         // states (`engine::check_webp_frame_sizes`). The
-        // resolver drops such a payload, as resvg drops any
-        // raster it cannot decode, and the document renders
-        // without it. The payload is the decode corpus seed: a
-        // 1x3 frame whose stream codes 2x3.
+        // resolver hands usvg the file's headers alone, which
+        // resvg cannot decode, and the document renders without
+        // the image, as with any raster resvg cannot decode. The
+        // payload is the decode corpus seed: a 1x3 frame whose
+        // stream codes 2x3.
         let seed = include_bytes!("../fuzz/corpus/decode/webp-anim-alpha-stream-wider");
         let backdrop = "<rect width=\"10\" height=\"10\" fill=\"#22aa66\"/>";
         let render = |body: &str| {
@@ -1224,6 +1243,20 @@ mod tests {
         let mut fitting = seed.to_vec();
         fitting[94..96].copy_from_slice(&1u16.to_le_bytes());
         assert_ne!(render(&image("image/webp", &fitting)), bare);
+        // The image keeps its place, as one that does not decode
+        // does: a filter whose region is the image's bounding box
+        // floods that box as it does over the file that draws.
+        let flooded = |payload: &[u8]| {
+            render(&format!(
+                "<filter id=\"f\" x=\"0\" y=\"0\" width=\"1\" height=\"1\">\
+                 <feFlood flood-color=\"#ff0000\"/></filter>\
+                 <g filter=\"url(#f)\"><image href=\"data:image/webp;base64,{}\" \
+                 x=\"2\" y=\"2\" width=\"6\" height=\"6\"/></g>",
+                b64(payload)
+            ))
+        };
+        assert_eq!(flooded(seed), flooded(&fitting));
+        assert_ne!(flooded(seed), bare);
     }
 
     #[test]

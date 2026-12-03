@@ -37,7 +37,8 @@
 //! coded size is read from its headers and compared with the frame
 //! header before image-webp decodes it, and such a frame is refused
 //! as a decode error ([`frame_of_another_size`]). image-webp
-//! refuses most of them too, and panics on the others.
+//! refuses most of them too, and panics on the others or
+//! decodes them at the wrong size.
 //! That covers the container:
 //! every chunk name, size and field around the frames'
 //! compressed data, and a frame libwebp refuses. Damage inside
@@ -263,7 +264,8 @@ fn lossless_size(stream: &[u8]) -> Option<(u32, u32)> {
 /// another size itself (0.2.4 and 0.2.5), but decodes a lossy
 /// frame with alpha into a buffer of the size the ANMF header
 /// states without comparing the two, and its chroma upsampling
-/// then runs past one buffer or the other and panics. Its frame
+/// then runs past one buffer or the other and panics, or for
+/// some sizes the frame decodes at the wrong size. Its frame
 /// iterator and its still decode (the image crate's, and resvg's
 /// for a WebP an SVG embeds) both reach those frames, so they are
 /// given no file this finds.
@@ -276,8 +278,10 @@ fn lossless_size(stream: &[u8]) -> Option<(u32, u32)> {
 /// `ALPH` chunk read as the lossy stream whatever its name. In a
 /// still (`read_image`): the first `VP8L` chunk after the VP8X
 /// chunk, or else the first `VP8 ` chunk, as its decoder records
-/// them; it refuses a still with both or neither. A stream it
-/// reads no size from is one it refuses.
+/// them; it refuses a still with both or neither, and decodes a
+/// `VP8L` stream it records from a first ANMF chunk in place of
+/// the `VP8 ` one ([`lossless_in_anmf`]). A stream it reads no
+/// size from is one it refuses.
 pub(super) fn frame_of_another_size(bytes: &[u8], frames: u32) -> Option<SizeDisagreement> {
     let Some(header) = header(bytes) else {
         return still_of_another_size(bytes);
@@ -355,7 +359,7 @@ fn still_of_another_size(bytes: &[u8]) -> Option<SizeDisagreement> {
     let stated = (u24(bytes, 24)? + 1, u24(bytes, 27)? + 1);
     let mut at = 20usize.checked_add(rounded)?;
     let end = at.checked_add(riff_size.saturating_sub(12))?;
-    let (mut lossy, mut lossless) = (None, None);
+    let (mut lossy, mut lossless, mut anmf) = (None, None, None);
     while at < end {
         let Some((fourcc, size, rounded)) = chunk_header(bytes, at) else {
             break;
@@ -364,16 +368,27 @@ fn still_of_another_size(bytes: &[u8]) -> Option<SizeDisagreement> {
         match &fourcc {
             b"VP8 " => _ = lossy.get_or_insert(payload),
             b"VP8L" => _ = lossless.get_or_insert(payload),
+            b"ANMF" => _ = anmf.get_or_insert(payload),
             _ => {}
         }
         at = at.checked_add(8)?.checked_add(rounded)?;
     }
+    if lossy.is_some() == lossless.is_some() {
+        return None;
+    }
+    // A `VP8L` stream that image-webp records from the first ANMF
+    // chunk is the one it decodes, in place of the `VP8 ` one.
+    if lossless.is_none()
+        && let Some(anmf) = anmf
+    {
+        lossless = lossless_in_anmf(bytes, anmf)?;
+    }
     let head =
         |(at, size): (usize, usize), len: usize| bytes.get(at..at.checked_add(size.min(len))?);
     let (kind, coded) = match (lossy, lossless) {
-        (None, Some(lossless)) => (StreamKind::Lossless, lossless_size(head(lossless, 5)?)?),
+        (_, Some(lossless)) => (StreamKind::Lossless, lossless_size(head(lossless, 5)?)?),
         (Some(lossy), None) => (StreamKind::Lossy, lossy_size(head(lossy, 10)?)?),
-        _ => return None,
+        (None, None) => return None,
     };
     (coded != stated).then_some(SizeDisagreement {
         frame: None,
@@ -381,6 +396,37 @@ fn still_of_another_size(bytes: &[u8]) -> Option<SizeDisagreement> {
         stated,
         coded,
     })
+}
+
+/// The `VP8L` stream image-webp records from a still's first
+/// ANMF chunk, whose payload is at `anmf`. Once it has the chunks
+/// after the VP8X chunk, image-webp reads two chunk headers from
+/// the first ANMF chunk's frame data and records each chunk under
+/// its name unless it has one by that name already, as it does
+/// the chunks of a still: the first header after the 16 bytes of
+/// the frame's fields, and, unless the chunk after the first ends
+/// past the ANMF chunk, a second one. It reads that second header
+/// where the first chunk's payload starts, without a seek, while
+/// it records the chunk as one that starts after the first chunk.
+/// `Some(None)` when neither is a `VP8L` chunk, and `None` when a
+/// header is cut short, which fails the file.
+fn lossless_in_anmf(bytes: &[u8], (start, size): (usize, usize)) -> Option<Option<(usize, usize)>> {
+    let end = start.checked_add(size)?;
+    let mut position = start.checked_add(16)?;
+    let mut read_at = position;
+    let mut lossless = None;
+    for _ in 0..2 {
+        let (fourcc, size, rounded) = chunk_header(bytes, read_at)?;
+        if &fourcc == b"VP8L" {
+            lossless.get_or_insert((position.checked_add(8)?, size));
+        }
+        read_at = read_at.checked_add(8)?;
+        position = position.checked_add(8)?.checked_add(rounded)?;
+        if position.checked_add(8)? > end {
+            break;
+        }
+    }
+    Some(lossless)
 }
 
 impl<'a> Animation<'a> {
