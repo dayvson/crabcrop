@@ -33,11 +33,11 @@
 //! module: the crate is pre-1.0 with breaking release
 //! trains roughly every two months, so containing the
 //! surface here keeps each migration a one-file job. The
-//! pin is c2pa 0.91.7: 0.91.0 is the first release that
+//! pin is c2pa 0.92.3: 0.91.0 is the first release that
 //! enforces the spec's exclusion rule (the October 2026
 //! forgery class), and the code builds on the explicit
-//! Context API from the start because the convenience
-//! constructors are removed in 0.92.
+//! Context API, the only one 0.92 keeps (the convenience
+//! constructors are removed there).
 
 use std::cell::Cell;
 use std::io::Cursor;
@@ -104,24 +104,43 @@ fn tsa_agent(connect: Duration, total: Duration) -> ureq::Agent {
 /// The SDK signer and the timed agent its timestamp
 /// requests go through (issue #397).
 /// `create_signer::from_keys` returns a signer that leaves
-/// `send_timestamp_request` to the trait default, and that
-/// default builds a fresh `Context::new()`, whose resolver
-/// has no timeout at all, whatever context the builder
-/// signs under. So the builder's context never reached the
-/// one call that talks to the authority. Each signing pass
-/// signs through a [`SignPass`], which overrides that call
-/// and delegates everything else unchanged.
+/// `send_timestamp_request` to the trait default. Before
+/// c2pa 0.92 that default built a fresh `Context::new()`,
+/// whose resolver has no timeout at all, whatever context
+/// the builder signs under. Since 0.92 it sends through the
+/// builder's context, but asks again after a failure that
+/// may pass (three attempts by default, half a second and
+/// then a second apart), and the SDK's ureq resolver puts
+/// the context's timestamp timeout (10 seconds by default)
+/// in place of the agent's total timeout for each attempt.
+/// Each signing pass signs through a [`SignPass`], which
+/// overrides that call and delegates everything else
+/// unchanged, and both contexts below hold the SDK to one
+/// attempt within the agent's bound.
 struct TimedSigner {
     inner: c2pa::BoxedSigner,
     agent: ureq::Agent,
+    /// The agent's total timeout, which the contexts also
+    /// give the SDK as its timestamp timeout.
+    request_timeout: Duration,
 }
 
 impl TimedSigner {
     /// A context whose resolver is the timed agent, with the
     /// SDK's defaults otherwise: it validates each manifest
     /// once it has signed it. The boot probe signs under it.
+    /// Its timestamp settings follow the agent: one attempt,
+    /// limited to the agent's total timeout, which the SDK's
+    /// ureq resolver sets on the request in place of the
+    /// agent's own.
     fn validating_context(&self) -> Context {
-        Context::new().with_resolver(self.agent.clone())
+        let mut context = Context::new().with_resolver(self.agent.clone());
+        let core = &mut context.settings_mut().core;
+        core.time_stamp_request_attempts = 1;
+        core.time_stamp_request_timeout_in_ms = u64::try_from(self.request_timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        context
     }
 
     /// The context a request's signing runs under. Without a
@@ -193,7 +212,11 @@ impl Signer for SignPass<'_> {
         self.signer.inner.timestamp_request_body(message)
     }
 
-    fn send_timestamp_request(&self, message: &[u8]) -> Option<c2pa::Result<Vec<u8>>> {
+    fn send_timestamp_request(
+        &self,
+        message: &[u8],
+        _context: &Context,
+    ) -> Option<c2pa::Result<Vec<u8>>> {
         let url = self.time_authority_url()?;
         // The SDK default skips the timestamp silently
         // when the request body cannot be built; an
@@ -205,6 +228,10 @@ impl Signer for SignPass<'_> {
             Ok(body) => body,
             Err(e) => return Some(Err(e)),
         };
+        // The request goes through the signer's own context,
+        // not the one the builder passes: its resolver is the
+        // timed agent and it asks once, whatever context the
+        // builder signs under.
         let reply = c2pa::crypto::time_stamp::default_rfc3161_request(
             &url,
             self.timestamp_request_headers(),
@@ -1021,12 +1048,16 @@ impl ProvenanceSigner {
             tsa.as_ref().map(|t| t.url.clone()),
         )
         .map_err(|e| e.to_string())?;
-        let agent = match &tsa {
-            Some(t) => tsa_agent(t.connect_timeout, t.request_timeout),
-            None => tsa_agent(TSA_CONNECT_TIMEOUT, TSA_REQUEST_TIMEOUT),
+        let (connect_timeout, request_timeout) = match &tsa {
+            Some(t) => (t.connect_timeout, t.request_timeout),
+            None => (TSA_CONNECT_TIMEOUT, TSA_REQUEST_TIMEOUT),
         };
         Ok(Self {
-            signer: TimedSigner { inner, agent },
+            signer: TimedSigner {
+                inner,
+                agent: tsa_agent(connect_timeout, request_timeout),
+                request_timeout,
+            },
             alg,
             tsa,
             name: String::new(),
@@ -2406,6 +2437,28 @@ mod tests {
         let tsa = TimestampAuthority::new("http://tsa.example/".to_string());
         assert_eq!(tsa.connect_timeout, Duration::from_secs(5));
         assert_eq!(tsa.request_timeout, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn signing_contexts_ask_the_authority_once_within_its_bound() {
+        // c2pa 0.92 asks an authority up to three times by
+        // default, each attempt limited by its own timestamp
+        // timeout (10 seconds), which its ureq resolver sets
+        // in place of the agent's total timeout. Both signing
+        // contexts hold it to one attempt within the
+        // authority's own bound.
+        let signer = ProvenanceSigner::build(
+            TEST_CHAIN.as_bytes(),
+            TEST_KEY.as_bytes(),
+            SigningAlg::Es256,
+            Some(short_bounds("http://tsa.example/".to_string())),
+        )
+        .expect("the test identity loads");
+        for context in [signer.signer.context(), signer.signer.validating_context()] {
+            let core = &context.settings().core;
+            assert_eq!(core.time_stamp_request_attempts, 1);
+            assert_eq!(core.time_stamp_request_timeout_in_ms, 500);
+        }
     }
 
     #[test]
