@@ -419,7 +419,14 @@ fn a_blurred_pad_of_a_gray_or_deep_image_within_the_limit_renders_as_it_did() {
     // the RGBA8 canvas, a wide and a tall canvas for each. The
     // check only reads sizes, so main renders these same bytes.
     // The images are built alike on every target (see
-    // [`gradient`]).
+    // [`gradient`]). The 16-bit images with alpha get a canvas
+    // they fit without a resample: fast_image_resize divides
+    // out 16-bit alpha with one f32 division on x86, and with
+    // an f32 reciprocal and a multiply on aarch64, which can
+    // round a sample one step apart, so the fit's bytes would
+    // differ between the CI's Linux and macOS runners. Their
+    // blurred cover, whose frame the check holds, still
+    // resamples.
     use sha2::Digest;
     let cases = [
         (
@@ -449,8 +456,8 @@ fn a_blurred_pad_of_a_gray_or_deep_image_within_the_limit_renders_as_it_did() {
         ),
         (
             image::ColorType::La16,
-            "pad:200x100:blur",
-            "cab894da5ee9995404258a63bf0666cb54cc9be9135cb7bbe00b721640a7cb5a",
+            "pad:200x48:blur",
+            "e282615e376e9527e71251a360f9a7b0f1bc5c65186678dd515e57e3a480233b",
         ),
         (
             image::ColorType::Rgb16,
@@ -459,8 +466,8 @@ fn a_blurred_pad_of_a_gray_or_deep_image_within_the_limit_renders_as_it_did() {
         ),
         (
             image::ColorType::Rgba16,
-            "pad:60x120:blur",
-            "0c9262820b79026d6ddd2cde34f8b3676c621fb1194cd6fad13f1bee242ae84a",
+            "pad:64x120:blur",
+            "b16c0385697d17a2db559f325b9d2059febab2647c6de741ce0da2f67bd90e38",
         ),
         (
             image::ColorType::Rgb32F,
