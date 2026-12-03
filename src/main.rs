@@ -1150,8 +1150,14 @@ fn shutdown_signal() -> impl std::future::Future<Output = ()> {
 /// `objectBoundingBox` units against the element, and draws
 /// a `textPath` whose `path` attribute holds its path, so
 /// renders of an SVG that uses any of these change, #852;
-/// and a JPEG whose only EXIF segment comes after its first
-/// scan, which now renders as stored, #788).
+/// a JPEG whose only EXIF segment comes after its first
+/// scan, which now renders as stored, #788; and an 8-bit RGB
+/// source with a profile that converts (Display P3, Adobe
+/// RGB and the like) whose first operation, a resize, a
+/// `fit-in`, a crop to a fixed alignment or a `crop-rect`
+/// fused with its resize, leaves fewer pixels than it has,
+/// which is now converted to sRGB after that resample
+/// instead of before it, so its pixels change, #813).
 const RENDERING_VERSION: u32 = 10;
 
 /// Fingerprint the configuration that shapes rendered
