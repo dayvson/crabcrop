@@ -317,6 +317,11 @@ fn the_conversion_waits_where_the_rule_says() {
         ("crop:30x30", Some(0)),
         ("crop:30x30:left", Some(0)),
         ("crop-rect:10x10:90x70/40x30", Some(1)),
+        // The count is of the result, not of the window it is
+        // cut from: a crop that enlarges a small window to fewer
+        // pixels than the frame holds converts after it too.
+        ("crop:240x10", Some(0)),
+        ("crop-rect:0x0:20x20/40x40", Some(1)),
         // No fewer pixels: the size the frame has, or more.
         ("120x80", None),
         ("120x0", None),
