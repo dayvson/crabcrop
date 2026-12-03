@@ -2281,35 +2281,18 @@ impl Loader {
 
     /// The checks of a `file://` source that its text decides,
     /// which [`Loader::load_file`] runs before it touches the
-    /// filesystem: file sources are configured, the URL parses
-    /// and names no host but this one, and its decoded path
-    /// holds no NUL and no component that would leave the root.
-    /// Returns the root and the decoded path.
+    /// filesystem: file sources are configured, then the steps
+    /// of [`file_source_relative`] (the URL parses and names no
+    /// host but this one, and its decoded path holds no NUL and
+    /// no component that would leave the root). Returns the
+    /// root and the path below it.
     fn check_file_text(&self, url: &str) -> Result<(&PathBuf, String), LoadError> {
         let Some(root) = &self.sources.file_root else {
             return Err(LoadError::Forbidden(
                 "file sources are not configured".to_string(),
             ));
         };
-        let parsed = parse_source(url)?;
-        match parsed.host_str() {
-            None | Some("") | Some("localhost") => {}
-            Some(host) => {
-                return Err(LoadError::Forbidden(format!(
-                    "file source host {host} is not local"
-                )));
-            }
-        }
-        let decoded = percent_decode(parsed.path());
-        if decoded.contains('\0') {
-            return Err(LoadError::InvalidSource(
-                "invalid file source path".to_string(),
-            ));
-        }
-        if !file_source_path_stays_in_root(decoded.trim_start_matches('/')) {
-            return Err(LoadError::NotFound);
-        }
-        Ok((root, decoded))
+        Ok((root, file_source_relative(url)?))
     }
 
     /// [`Loader::load_file`], running `after_check` once the
@@ -2323,12 +2306,11 @@ impl Loader {
         after_check: impl FnOnce(),
     ) -> Result<LoadBody, LoadError> {
         use tokio::io::AsyncReadExt;
-        let (root, decoded) = self.check_file_text(url)?;
-        let relative = decoded.trim_start_matches('/');
+        let (root, relative) = self.check_file_text(url)?;
         // The path text itself is resolved, not a normal form
         // of it, so a trailing slash still asks for a
         // directory, as the filesystem reads it.
-        let canonical = tokio::fs::canonicalize(root.join(relative))
+        let canonical = tokio::fs::canonicalize(root.join(&relative))
             .await
             .map_err(|_| LoadError::NotFound)?;
         if !canonical.starts_with(root) {
@@ -2884,15 +2866,16 @@ pub(crate) fn fetched_form(url: &str) -> std::borrow::Cow<'_, str> {
 
 /// The path below the file root that [`Loader::load`] opens
 /// for the `file://` URL `url`, or the refusal it answers from
-/// the text alone: the steps `Loader::load_file_checked` takes
-/// before it resolves the path, through the same functions,
-/// and with its errors (a test holds the two to the same
+/// the text alone (issue #836): the steps
+/// `Loader::check_file_text` takes once file sources are
+/// configured, before the path is resolved, so a cache key
+/// built without a `Loader` and the load itself derive the
+/// path in one place (a test holds the two to the same
 /// answers). URL parsing drops a `localhost` host and resolves
 /// dot segments; the path is then decoded and its leading
 /// slashes trimmed.
 fn file_source_relative(url: &str) -> Result<String, LoadError> {
-    let parsed =
-        Url::parse(url).map_err(|e| LoadError::InvalidSource(format!("invalid url: {e}")))?;
+    let parsed = parse_source(url)?;
     match parsed.host_str() {
         None | Some("") | Some("localhost") => {}
         Some(host) => {
