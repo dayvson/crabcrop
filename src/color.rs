@@ -76,14 +76,22 @@ pub fn extract_source_meta(bytes: &[u8], preserve: bool) -> SourceMeta {
 /// (reassembled in sequence order) and, when `preserve` is
 /// set, the first EXIF segment, XMP, and the Photoshop
 /// segment. Fill bytes ahead of a marker are skipped (issue
-/// #855).
+/// #855), and so are stray bytes and stuffed zeros between
+/// segments, as zune-jpeg, which decodes the file, and the
+/// EXIF orientation read skip them.
 fn extract_jpeg_meta(bytes: &[u8], preserve: bool) -> SourceMeta {
     let mut meta = SourceMeta::default();
     let mut icc_chunks: Vec<(u8, Vec<u8>)> = Vec::new();
     let mut pos = 2; // past SOI
     while pos + 4 <= bytes.len() {
         if bytes[pos] != 0xFF {
-            break;
+            // Stray bytes, which start no marker: the walk
+            // goes on at the next 0xFF, or ends with the data.
+            let Some(stray) = bytes[pos..].iter().position(|&b| b == 0xFF) else {
+                break;
+            };
+            pos += stray;
+            continue;
         }
         let marker = bytes[pos + 1];
         if marker == 0xFF {
@@ -97,8 +105,10 @@ fn extract_jpeg_meta(bytes: &[u8], preserve: bool) -> SourceMeta {
         if marker == 0xDA || marker == 0xD9 {
             break; // SOS or EOI: the metadata region ended
         }
-        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
-            pos += 2; // standalone markers carry no length
+        // A stuffed zero (0xFF 0x00) is no marker, and the
+        // standalone markers carry no length.
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            pos += 2;
             continue;
         }
         let len = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
@@ -3274,6 +3284,87 @@ mod tests {
             assert_eq!(meta.icc.as_deref(), Some(&icc[..]), "{n}");
             assert!(meta.xmp.is_none(), "{n}");
         }
+    }
+
+    #[test]
+    fn segments_behind_stray_bytes_are_read() {
+        // Bytes between segments that start no marker, and
+        // stuffed zeros (0xFF 0x00) there: zune-jpeg, which
+        // decodes the file, and the EXIF orientation read pass
+        // over both to the next marker. The walk stopped at
+        // them, so a profile behind them was not read and the
+        // source rendered unconverted, as with fill bytes.
+        let icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+        let tiff = oriented_tiff(6, true);
+        let photoshop = iptc_photoshop();
+        let packet = b"<x:xmpmeta/>";
+        let strays: [&[u8]; 4] = [
+            &[0x00],
+            &[0x12, 0x34, 0x56],
+            &[0xFF, 0x00],
+            &[0x00, 0xFF, 0x00, 0xFF, 0xFF, 0x00, 0x7F],
+        ];
+        for stray in strays {
+            let src = jpeg_of(&[
+                stray,
+                &exif_segment(&tiff),
+                stray,
+                &xmp_segment(packet),
+                stray,
+                &icc_chunk(1, 1, &icc),
+                stray,
+                &jpeg_segment(0xED, &photoshop).unwrap(),
+                stray,
+                SCAN_AND_END,
+            ]);
+            assert_eq!(
+                crate::engine::exif_orientation(&src),
+                Some(6),
+                "{stray:02x?}"
+            );
+            let meta = extract_source_meta(&src, true);
+            assert_eq!(meta.icc.as_deref(), Some(&icc[..]), "{stray:02x?}");
+            assert_eq!(meta.exif_tiff, Some(sanitized(&tiff)), "{stray:02x?}");
+            assert_eq!(meta.xmp.as_deref(), Some(&packet[..]), "{stray:02x?}");
+            assert_eq!(meta.photoshop.as_ref(), Some(&photoshop), "{stray:02x?}");
+            // Cut short anywhere, the walk reads some of the
+            // segments the whole file holds, and nothing else.
+            for cut in 0..src.len() {
+                let part = extract_source_meta(&src[..cut], true);
+                assert!(part.icc.is_none() || part.icc == meta.icc, "{cut}");
+                assert!(part.exif_tiff.is_none() || part.exif_tiff == meta.exif_tiff);
+                assert!(part.xmp.is_none() || part.xmp == meta.xmp, "{cut}");
+                assert!(part.photoshop.is_none() || part.photoshop == meta.photoshop);
+            }
+        }
+        // A photograph with stray bytes ahead of its profile:
+        // zune-jpeg reads the profile there, and so does the
+        // walk.
+        let file = include_bytes!("../tests/functional/corpus/icc.jpg");
+        let want = extract_source_meta(file, false).icc;
+        assert!(want.is_some());
+        let app2 = file
+            .windows(ICC_JPEG_HEADER.len())
+            .position(|w| w == ICC_JPEG_HEADER)
+            .unwrap()
+            - 4;
+        for stray in strays {
+            let src = [&file[..app2], stray, &file[app2..]].concat();
+            let mut zune = zune_jpeg::JpegDecoder::new_with_options(
+                zune_core::bytestream::ZCursor::new(&src[..]),
+                zune_core::options::DecoderOptions::default().set_strict_mode(false),
+            );
+            zune.decode_headers().unwrap();
+            assert_eq!(zune.icc_profile(), want, "{stray:02x?}");
+            assert_eq!(extract_source_meta(&src, false).icc, want, "{stray:02x?}");
+        }
+        // Stray bytes to the end of the data: the walk keeps
+        // what came ahead and ends with the data.
+        let src = jpeg_of(&[&icc_chunk(1, 1, &icc), &[0x12; 1000]]);
+        assert_eq!(
+            extract_source_meta(&src, false).icc.as_deref(),
+            Some(&icc[..])
+        );
     }
 
     /// A zlib stream of `len` zero bytes: about a
