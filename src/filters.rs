@@ -2153,6 +2153,77 @@ fn fliph_in_place(img: &mut DynamicImage) {
     }
 }
 
+/// Mirror the `(x, y, w, h)` part of an 8-bit frame where it
+/// sits (issue #805): left to right when `across`, each row's
+/// span of the part reversed, in bands over threads as
+/// [`mirror_rows`] bands a whole frame; else top to bottom, the
+/// part's rows swapped as [`flipv_fast`] swaps a frame's. The
+/// pixels outside the part stay where they are. `false`, and the
+/// frame untouched, for another layout or a part that does not
+/// lie inside the frame.
+pub(crate) fn mirror_part(
+    img: &mut DynamicImage,
+    (x, y, w, h): (u32, u32, u32, u32),
+    across: bool,
+) -> bool {
+    fn mirror<const CH: usize>(
+        raw: &mut [u8],
+        width: usize,
+        (x, y, w, h): (usize, usize, usize, usize),
+        across: bool,
+    ) {
+        let stride = width * CH;
+        if stride == 0 || w == 0 || h == 0 {
+            return;
+        }
+        let rows = &mut raw[y * stride..(y + h) * stride];
+        let span = x * CH..(x + w) * CH;
+        if across {
+            let reverse = |band: &mut [u8]| {
+                for row in band.chunks_exact_mut(stride) {
+                    row[span.clone()].as_chunks_mut::<CH>().0.reverse();
+                }
+            };
+            let br = perm_band_rows(h, w * h * CH);
+            if br >= h {
+                reverse(rows);
+                return;
+            }
+            let reverse = &reverse;
+            std::thread::scope(|s| {
+                for band in rows.chunks_mut(br * stride) {
+                    s.spawn(move || reverse(band));
+                }
+            });
+        } else {
+            let (top, rest) = rows.split_at_mut(h / 2 * stride);
+            // Past the middle row of an odd count, which stays.
+            let bottom = &mut rest[h % 2 * stride..];
+            for (a, b) in top
+                .chunks_exact_mut(stride)
+                .zip(bottom.chunks_exact_mut(stride).rev())
+            {
+                a[span.clone()].swap_with_slice(&mut b[span.clone()]);
+            }
+        }
+    }
+    let inside = u64::from(x) + u64::from(w) <= u64::from(img.width())
+        && u64::from(y) + u64::from(h) <= u64::from(img.height());
+    if !inside {
+        return false;
+    }
+    let width = img.width() as usize;
+    let part = (x as usize, y as usize, w as usize, h as usize);
+    match img {
+        DynamicImage::ImageLuma8(i) => mirror::<1>(i, width, part, across),
+        DynamicImage::ImageLumaA8(i) => mirror::<2>(i, width, part, across),
+        DynamicImage::ImageRgb8(i) => mirror::<3>(i, width, part, across),
+        DynamicImage::ImageRgba8(i) => mirror::<4>(i, width, part, across),
+        _ => return false,
+    }
+    true
+}
+
 // ---------------- huerotate ----------------
 
 fn hue_matrix(value: i32) -> [f64; 9] {

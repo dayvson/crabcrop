@@ -247,9 +247,9 @@ pub(in crate::engine) fn step_down_hint<T>(
 /// sizes the walk of [`crate::explain::settle_hint`] (the
 /// `/explain` forecast's) finds within the output limits, so
 /// a factor the limits plainly refuse costs no decode. The
-/// walk starts from the size the decode hands the chain: the
-/// header's, turned by the EXIF orientation where the decode
-/// turns it. Where the header states no size, and for an SVG
+/// walk starts from the size the chain works from: the
+/// header's, turned by the EXIF orientation where the chain
+/// turns the frame or reads it turned (issue #805). Where the header states no size, and for an SVG
 /// (whose intrinsic size takes a worker of its own) or a
 /// HEIC (whose decoder turns it by metadata of its own), the
 /// render starts at the hint and steps on its refusals alone.
@@ -272,8 +272,9 @@ fn hint_start(
     let Some((width, height)) = probe.dimensions else {
         return hint;
     };
-    // `decode_source` turns a still by its EXIF orientation;
-    // GIF and animated WebP frames keep their stored size.
+    // A still's chain works from its size turned by its EXIF
+    // orientation; GIF and animated WebP frames keep their
+    // stored size.
     let turned = probe.kind != "gif"
         && webp_animation_params(bytes).is_none()
         && matches!(exif_orientation(bytes), Some(5..=8));

@@ -295,7 +295,7 @@ impl<'a> FirstOp<'a> {
 /// the image dimensions alone. The smart, face and object
 /// alignments read the pixels to place the window, so they
 /// decode at full size and run the crop on the full frame.
-fn is_fixed_fill_align(align: &Align) -> bool {
+pub(in crate::engine) fn is_fixed_fill_align(align: &Align) -> bool {
     matches!(
         align,
         Align::Center
