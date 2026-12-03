@@ -341,3 +341,138 @@ fn each_disposal_method_leaves_the_screen_as_the_image_crate_leaves_it() {
         );
     }
 }
+
+#[test]
+fn frame_headers_at_the_ends_of_their_fields_decode_as_the_image_crates_frames() {
+    // The frame header's offsets and sides are 16 bits each, and the
+    // gif crate takes any of them: offsets of 65535, sides of 0, of
+    // the decode dimension and past it, and frames far past or far
+    // larger than screens of no pixels, one pixel and one row or
+    // column at the decode dimension. The rows composited stay
+    // inside the frame and the screen: the same frames or the same
+    // error, and no panic. Frames whose pixels fit in a test are
+    // written whole; larger ones carry one pixel of data and reach
+    // the limits, the gif crate's memory limit or its end of data.
+    let screens: [(u16, u16); 7] = [
+        (0, 0),
+        (0, 5),
+        (5, 0),
+        (1, 1),
+        (5, 5),
+        (16384, 1),
+        (1, 16384),
+    ];
+    let whole: [(u16, u16, u16, u16); 21] = [
+        (0, 0, 0, 0),
+        (0, 0, 0, 5),
+        (0, 0, 5, 0),
+        (3, 3, 0, 0),
+        (65535, 65535, 0, 0),
+        (65535, 65535, 1, 1),
+        (65534, 0, 2, 1),
+        (0, 65534, 1, 2),
+        (65535, 0, 16384, 1),
+        (0, 65535, 1, 16384),
+        (16383, 0, 16384, 1),
+        (0, 16383, 1, 16384),
+        (4, 4, 16384, 1),
+        (0, 0, 16384, 1),
+        (0, 0, 1, 16384),
+        (1, 1, 2, 2),
+        (0, 0, 5, 5),
+        (0, 0, 1, 1),
+        // Sides past the decode dimension, which the limits refuse
+        // before the frame decodes.
+        (0, 0, 16385, 1),
+        (0, 0, 65535, 1),
+        (65535, 0, 65535, 1),
+    ];
+    let short: [(u16, u16, u16, u16); 5] = [
+        (0, 0, 65535, 65535),
+        (65535, 65535, 65535, 65535),
+        (0, 0, 8192, 8192),
+        (0, 0, 1000, 1000),
+        (65000, 1, 1000, 1000),
+    ];
+    let colors = [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255];
+    let one_pixel = {
+        let mut frame = gif::Frame {
+            width: 1,
+            height: 1,
+            buffer: vec![2].into(),
+            ..gif::Frame::default()
+        };
+        frame.make_lzw_pre_encoded();
+        frame.buffer
+    };
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    let (mut files, mut frames, mut composited) = (0, 0, 0);
+    for (width, height) in screens {
+        for (i, &(left, top, w, h)) in whole.iter().chain(&short).enumerate() {
+            let is_whole = i < whole.len();
+            for dispose in DISPOSALS {
+                let mut bytes = Vec::new();
+                {
+                    let mut encoder =
+                        gif::Encoder::new(&mut bytes, width, height, &colors).unwrap();
+                    // A screen of colour 1, the frame under test, then
+                    // a frame at the origin that shows what it left.
+                    let ground = gif::Frame {
+                        width,
+                        height,
+                        buffer: vec![1; usize::from(width) * usize::from(height)].into(),
+                        ..gif::Frame::default()
+                    };
+                    encoder.write_frame(&ground).unwrap();
+                    let transparent = (rng.below(2) == 0).then_some(0);
+                    let mut frame = gif::Frame {
+                        left,
+                        top,
+                        width: w,
+                        height: h,
+                        dispose,
+                        transparent,
+                        interlaced: rng.below(3) == 0,
+                        delay: rng.below(300) as u16,
+                        ..gif::Frame::default()
+                    };
+                    if is_whole {
+                        frame.buffer = (0..usize::from(w) * usize::from(h))
+                            .map(|_| rng.below(4) as u8)
+                            .collect::<Vec<u8>>()
+                            .into();
+                        encoder.write_frame(&frame).unwrap();
+                    } else {
+                        frame.buffer = one_pixel.clone();
+                        encoder.write_lzw_pre_encoded_frame(&frame).unwrap();
+                    }
+                    let last = gif::Frame {
+                        width: 2,
+                        height: 2,
+                        transparent: Some(0),
+                        buffer: vec![0, 3, 0, 0].into(),
+                        ..gif::Frame::default()
+                    };
+                    encoder.write_frame(&last).unwrap();
+                }
+                let got = assert_same(
+                    &format!("{width}x{height} screen, frame {w}x{h} at {left},{top}, {dispose:?}"),
+                    &bytes,
+                    &limits_with_alloc(None),
+                );
+                if got > 1 {
+                    composited += 1;
+                }
+                frames += got;
+                files += 1;
+            }
+        }
+    }
+    assert_eq!(files, 7 * 26 * 4);
+    // The frame under test reached the screen in this many files.
+    assert!(
+        composited > 250,
+        "{composited} of {files} files, {frames} frames"
+    );
+    eprintln!("{composited} of {files} files composited the frame under test, {frames} frames");
+}
