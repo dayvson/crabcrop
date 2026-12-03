@@ -15,7 +15,8 @@ use std::sync::Once;
 use image::DynamicImage;
 
 use super::animated::{
-    check_webp_first_frame_budget, decode_gif_frames, decode_webp_frames, webp_animation_params,
+    check_webp_first_frame_budget, check_webp_frame_sizes, decode_gif_frames, decode_webp_frames,
+    webp_animation_params,
 };
 use super::limits::{MAX_DECODE_ALLOC, MAX_DECODE_DIMENSION};
 use super::resize::{fit_in_box, proportional_side, scale_px};
@@ -117,8 +118,11 @@ pub fn decode_image(bytes: &[u8]) -> Result<DynamicImage, EngineError> {
             // libwebp's still decode refuses an animated file, which
             // the image crate decodes below to its first frame, onto
             // a canvas of its own: it is charged as a one-frame
-            // animation.
+            // animation. The frame the image crate decodes, that one
+            // or the image of a still libwebp refuses, has its size
+            // checked as the frame iterator's frames do.
             check_webp_first_frame_budget(bytes)?;
+            check_webp_frame_sizes(bytes, 1)?;
         }
         _ => {}
     }

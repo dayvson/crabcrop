@@ -613,6 +613,34 @@ pub(in crate::engine) fn check_webp_first_frame_budget(bytes: &[u8]) -> Result<(
     check_webp_held(&header, header.frames.min(1))
 }
 
+/// Refuse a WebP before image-webp decodes it when one of the
+/// frames it would decode, the first `frames` of an animation or a
+/// still's image, has a stream that codes another size than the
+/// frame's header states (see [`webp_anim::frame_of_another_size`]).
+/// image-webp refuses such a frame itself when it is lossless or
+/// lossy without alpha, with this error, and panics on some lossy
+/// frames with alpha; each kind is refused here alike. Before the
+/// image crate's frame iterator every frame is checked; before its
+/// still decode, which reads an animation's first frame alone,
+/// that frame.
+pub(crate) fn check_webp_frame_sizes(bytes: &[u8], frames: u32) -> Result<(), EngineError> {
+    let Some(frame) = webp_anim::frame_of_another_size(bytes, frames) else {
+        return Ok(());
+    };
+    let which = match frame.frame {
+        Some(index) => format!("frame {}", index + 1),
+        None => "image".to_string(),
+    };
+    let stream = match frame.kind {
+        webp_anim::StreamKind::Lossless => "lossless",
+        webp_anim::StreamKind::Lossy | webp_anim::StreamKind::LossyWithAlpha => "lossy",
+    };
+    let ((w, h), (cw, ch)) = (frame.stated, frame.coded);
+    Err(EngineError::Decode(format!(
+        "WebP {which} states {w}x{h} and its {stream} stream codes {cw}x{ch}: inconsistent image sizes"
+    )))
+}
+
 /// Refuse a decode that keeps `frames` frames of the animated
 /// WebP `header` describes when, with the two canvas-sized
 /// buffers a decoder holds beside them (see
@@ -762,7 +790,9 @@ impl From<AnimatedFormat> for ImageFormat {
 /// see [`webp_anim`]). The image crate's iterator still takes,
 /// from the start, any file that walk does not handle, so an
 /// unusual or broken file gets the frames or the error it
-/// always got.
+/// always got, except one with a frame whose stream codes another
+/// size than its header states, which is refused from the headers
+/// before the iterator decodes it (see [`check_webp_frame_sizes`]).
 pub(in crate::engine) fn decode_webp_frames(
     bytes: &[u8],
     deadline: Option<std::time::Instant>,
@@ -777,6 +807,10 @@ pub(in crate::engine) fn decode_webp_frames(
     if let Some(frames) = webp_frames_through_libwebp(bytes, background, deadline) {
         return frames;
     }
+    // The walk hands back every file with a frame whose stream
+    // codes another size than its header states; the iterator
+    // gets none of them.
+    check_webp_frame_sizes(bytes, u32::MAX)?;
     collect_frames(decoder.into_frames(), "WebP", deadline)
 }
 

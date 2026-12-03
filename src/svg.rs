@@ -675,7 +675,13 @@ fn nested_cost(text: &str, depth: usize) -> Result<Option<expansion::Cost>, Stri
 /// rasters go to usvg's default handling, and a payload usvg
 /// would parse as a nested SVG is bounded and charged against
 /// `budget` first. A gzip-compressed (svgz) payload is not
-/// parsed at all: usvg inflates it with no size limit.
+/// parsed at all: usvg inflates it with no size limit. A WebP
+/// whose image, or an animation's first frame, the engine refuses
+/// for its size (`engine::check_webp_frame_sizes`) resolves to its
+/// VP8X chunk alone ([`webp_headers_alone`]): it keeps its place
+/// and size and draws nothing, as a raster that does not decode
+/// draws nothing, where resvg would decode it with image-webp,
+/// which refuses it, panics on it, or decodes it at another size.
 fn nested_svg_resolver(budget: Arc<Mutex<NestedBudget>>) -> usvg::ImageHrefDataResolverFn<'static> {
     let default = usvg::ImageHrefResolver::default_data_resolver();
     Box::new(move |mime, data, options| {
@@ -687,6 +693,10 @@ fn nested_svg_resolver(budget: Arc<Mutex<NestedBudget>>) -> usvg::ImageHrefDataR
             _ => false,
         };
         if !svg {
+            if crate::engine::check_webp_frame_sizes(&data, 1).is_err() {
+                let headers = webp_headers_alone(&data)?;
+                return default(mime, Arc::new(headers), options);
+            }
             return default(mime, data, options);
         }
         if data.starts_with(&[0x1f, 0x8b]) {
@@ -713,6 +723,21 @@ fn nested_svg_resolver(budget: Arc<Mutex<NestedBudget>>) -> usvg::ImageHrefDataR
         lock().depth = depth;
         tree.ok().map(usvg::ImageKind::SVG)
     })
+}
+
+/// A WebP of `data`'s VP8X chunk alone: the RIFF header and a
+/// VP8X chunk with `data`'s flags and canvas, and no other chunk.
+/// usvg reads the same size from it as from `data`, so the image
+/// keeps its place in the tree, its bounding box and its charge
+/// against the decode budget, and resvg's image-webp refuses it
+/// as it opens it, for the image or the chunks its flags name,
+/// without reading any image data. `None` for a payload too short
+/// to hold the chunk's fields, which the size check never refuses.
+fn webp_headers_alone(data: &[u8]) -> Option<Vec<u8>> {
+    let fields = data.get(20..30)?;
+    let mut headers = b"RIFF\x16\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
+    headers.extend_from_slice(fields);
+    Some(headers)
 }
 
 /// The raster signatures usvg's sniffing recognizes in a
@@ -1184,6 +1209,57 @@ mod tests {
     }
 
     #[test]
+    fn an_embedded_webp_whose_first_frame_disagrees_with_its_size_draws_nothing() {
+        // resvg decodes an embedded WebP's first frame with
+        // image-webp, which panics on a lossy frame with alpha
+        // whose stream codes another size than its ANMF header
+        // states (`engine::check_webp_frame_sizes`). The
+        // resolver hands usvg the file's headers alone, which
+        // resvg cannot decode, and the document renders without
+        // the image, as with any raster resvg cannot decode. The
+        // payload is the decode corpus seed: a 1x3 frame whose
+        // stream codes 2x3.
+        let seed = include_bytes!("../fuzz/corpus/decode/webp-anim-alpha-stream-wider");
+        let backdrop = "<rect width=\"10\" height=\"10\" fill=\"#22aa66\"/>";
+        let render = |body: &str| {
+            let svg = svg_document(&format!("{backdrop}{body}"));
+            prepare(svg.as_bytes()).unwrap().render(10, 10).unwrap()
+        };
+        let image = |mime: &str, payload: &[u8]| {
+            format!(
+                "<image href=\"data:{mime};base64,{}\" width=\"10\" height=\"10\"/>",
+                b64(payload)
+            )
+        };
+        let bare = render("");
+        for mime in ["image/webp", "text/plain"] {
+            assert_eq!(render(&image(mime, seed)), bare, "{mime}");
+        }
+        // The same file with the stream's width (at byte 94: the
+        // ANMF chunk at 44, its frame header, the 4-byte ALPH
+        // chunk, the VP8 chunk header, the frame tag and the
+        // start code) back at the frame's 1: it draws.
+        assert_eq!(seed[94..96], 2u16.to_le_bytes());
+        let mut fitting = seed.to_vec();
+        fitting[94..96].copy_from_slice(&1u16.to_le_bytes());
+        assert_ne!(render(&image("image/webp", &fitting)), bare);
+        // The image keeps its place, as one that does not decode
+        // does: a filter whose region is the image's bounding box
+        // floods that box as it does over the file that draws.
+        let flooded = |payload: &[u8]| {
+            render(&format!(
+                "<filter id=\"f\" x=\"0\" y=\"0\" width=\"1\" height=\"1\">\
+                 <feFlood flood-color=\"#ff0000\"/></filter>\
+                 <g filter=\"url(#f)\"><image href=\"data:image/webp;base64,{}\" \
+                 x=\"2\" y=\"2\" width=\"6\" height=\"6\"/></g>",
+                b64(payload)
+            ))
+        };
+        assert_eq!(flooded(seed), flooded(&fitting));
+        assert_ne!(flooded(seed), bare);
+    }
+
+    #[test]
     fn hostile_rasters_outside_group_children_are_refused() {
         // Issue #398: a 16000x16000 payload (about 1 GB as
         // RGBA) was refused as a plain <image> but decoded
@@ -1562,6 +1638,55 @@ mod tests {
         let small = feimage_chain(10, 3, "href");
         let prepared = prepare(small.as_bytes()).unwrap();
         assert!(count_expanded(prepared.tree.root(), MAX_EXPANDED_NODES) < 2_000);
+    }
+
+    /// The issue #443 chain with every level's filter set by a
+    /// style sheet that `open` starts, instead of an attribute.
+    fn styled_feimage_chain(open: &str, n: usize) -> String {
+        let mut body = String::from(open);
+        for i in 1..=n {
+            body.push_str(&format!("#r{i} {{ filter: url(#f{i}) }} "));
+        }
+        body.push_str("</style><defs><rect id=\"r0\" width=\"10\" height=\"10\"/>");
+        for i in 1..=n {
+            body.push_str(&format!("<filter id=\"f{i}\">"));
+            body.push_str(&format!("<feImage href=\"#r{}\"/>", i - 1).repeat(10));
+            body.push_str(&format!(
+                "</filter><rect id=\"r{i}\" width=\"10\" height=\"10\"/>"
+            ));
+        }
+        body.push_str(&format!(
+            "</defs><rect width=\"10\" height=\"10\" filter=\"url(#f{n})\"/>"
+        ));
+        svg_document(&body)
+    }
+
+    #[test]
+    fn the_bound_reads_every_style_sheet_usvg_applies() {
+        // usvg applies a `<style>` whose type is empty or
+        // `text/css` in any letter case, as well as one with no
+        // type: two levels of the chain draw a hundred rects
+        // through it. The bound reads the same sheets, so six
+        // levels are refused before usvg parses them.
+        for open in ["<style>", "<style type=\"\">", "<style type=\"TEXT/CSS\">"] {
+            let small = prepare(styled_feimage_chain(open, 2).as_bytes()).unwrap();
+            assert!(
+                count_expanded(small.tree.root(), MAX_EXPANDED_NODES) > 100,
+                "{open}"
+            );
+            let clean = sanitize(&styled_feimage_chain(open, 6)).unwrap();
+            let doc = roxmltree::Document::parse(&clean).unwrap();
+            match check_expansion(&doc, MAX_CONVERSION_DEPTH) {
+                Err(refusal) => assert!(refusal.contains("node limit"), "{open}: {refusal}"),
+                Ok(cost) => panic!("{open}: the bound accepted it: {cost:?}"),
+            }
+        }
+        // usvg also reads a sheet's text past a comment, which
+        // only a nested image still carries (the sanitizer
+        // drops the document's own comments).
+        let nested = styled_feimage_chain("<style><!-- a note -->", 6);
+        let err = nested_cost(&nested, MAX_CONVERSION_DEPTH).unwrap_err();
+        assert!(err.contains("node limit"), "{err}");
     }
 
     #[test]

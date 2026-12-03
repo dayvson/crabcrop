@@ -383,7 +383,8 @@ fn check_href_cycles<'a, 'input>(
 
 /// Bound what usvg builds for `doc`, or say why it is refused.
 pub(super) fn bound(doc: &roxmltree::Document, limits: Limits) -> Result<Cost, Refusal> {
-    let facts = Facts::gather(doc)?;
+    let sheets = style_sheets(doc);
+    let facts = Facts::gather(doc, &sheets)?;
     // usvg follows `href` on gradients, patterns, and filters
     // with a guard that misses cycles not passing through the
     // element it started from, so such a cycle hangs it before
@@ -395,6 +396,26 @@ pub(super) fn bound(doc: &roxmltree::Document, limits: Limits) -> Result<Cost, R
         .saturating_mul(4)
         .saturating_add(4 * doc.descendants().len() as u64);
     run_walk(doc, &facts, limits, fuel)
+}
+
+/// The text of every `<style>` element usvg applies: one whose
+/// `type` is absent, empty, or `text/css` in any letter case,
+/// read as all of its text, past any comment or processing
+/// instruction, as usvg reads it.
+fn style_sheets(doc: &roxmltree::Document) -> Vec<String> {
+    doc.descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "style")
+        .filter(|n| {
+            n.attribute("type")
+                .is_none_or(|t| t.is_empty() || t.eq_ignore_ascii_case("text/css"))
+        })
+        .map(|n| {
+            n.children()
+                .filter(|c| c.is_text())
+                .filter_map(|c| c.text())
+                .collect()
+        })
+        .collect()
 }
 
 /// The expansion walk from the document's root, with `fuel`
@@ -442,7 +463,9 @@ struct Facts<'a, 'input> {
 }
 
 impl<'a, 'input> Facts<'a, 'input> {
-    fn gather(doc: &'a roxmltree::Document<'input>) -> Result<Self, Refusal> {
+    /// The facts of `doc`, whose style sheets ([`style_sheets`])
+    /// are `sheets`.
+    fn gather(doc: &'a roxmltree::Document<'input>, sheets: &'a [String]) -> Result<Self, Refusal> {
         let count = doc.descendants().len() + 1;
         let mut facts = Facts {
             ids: HashMap::new(),
@@ -458,7 +481,7 @@ impl<'a, 'input> Facts<'a, 'input> {
                 }
             }
         }
-        let rules = facts.style_rules(doc);
+        let rules = facts.style_rules(sheets);
         // Matching every kept rule against every element is
         // quadratic in the document, so it is capped: a
         // document whose rules and elements together would make
@@ -617,8 +640,8 @@ impl<'a, 'input> Facts<'a, 'input> {
             .collect()
     }
 
-    /// The style sheet usvg applies (the text of every `<style>`
-    /// element whose type is absent or `text/css`), keeping only
+    /// The style sheet usvg applies (`sheets`, see
+    /// [`style_sheets`]), keeping only
     /// the declarations that can cost something: a reference to
     /// an element that converts content, `inherit`, or a context
     /// paint. Matching every rule against every element is the
@@ -626,18 +649,10 @@ impl<'a, 'input> Facts<'a, 'input> {
     /// color or a gradient cannot add to the bound; dropping its
     /// declarations only lets an inherited value from further up
     /// through, which overestimates.
-    fn style_rules(&self, doc: &'a roxmltree::Document) -> Vec<simplecss::Rule<'a>> {
+    fn style_rules(&self, sheets: &'a [String]) -> Vec<simplecss::Rule<'a>> {
         let mut sheet = simplecss::StyleSheet::new();
-        for node in doc.descendants() {
-            if !(node.is_element() && node.tag_name().name() == "style") {
-                continue;
-            }
-            if !matches!(node.attribute("type"), None | Some("text/css")) {
-                continue;
-            }
-            if let Some(text) = node.text() {
-                sheet.parse_more(text);
-            }
+        for text in sheets {
+            sheet.parse_more(text);
         }
         if sheet.rules.is_empty() {
             return Vec::new();
@@ -1231,7 +1246,8 @@ mod tests {
     /// out of the real budget.
     fn walk_with_fuel(svg: &str, fuel: u64) -> Result<Cost, Refusal> {
         let doc = roxmltree::Document::parse(svg).unwrap();
-        let facts = Facts::gather(&doc).unwrap();
+        let sheets = style_sheets(&doc);
+        let facts = Facts::gather(&doc, &sheets).unwrap();
         run_walk(
             &doc,
             &facts,
@@ -1288,6 +1304,31 @@ mod tests {
         let base = bound_of(&none).unwrap().nodes;
         assert_eq!(bound_of(&css).unwrap().nodes, base + 3);
         assert_eq!(bound_of(&inline).unwrap().nodes, base + 3);
+    }
+
+    #[test]
+    fn every_style_sheet_usvg_applies_is_followed() {
+        // usvg applies a `<style>` whose type is absent, empty,
+        // or `text/css` in any letter case, and reads all of its
+        // text, past a comment or a processing instruction.
+        let body = "<defs><g id=\"t\"><rect width=\"1\" height=\"1\"/></g>\
+                    <filter id=\"f\"><feImage href=\"#t\"/></filter></defs>\
+                    <rect class=\"x\" width=\"1\" height=\"1\"/>";
+        let base = bound_of(&svg(body)).unwrap().nodes;
+        for style in [
+            "<style type=\"\">.x { filter: url(#f) }</style>",
+            "<style type=\"Text/CSS\">.x { filter: url(#f) }</style>",
+            "<style>.y { fill: red } <!-- a note --> .x { filter: url(#f) }</style>",
+            "<style><?note?>.x { filter: url(#f) }</style>",
+        ] {
+            let cost = bound_of(&svg(&format!("{style}{body}"))).unwrap();
+            assert_eq!(cost.nodes, base + 3, "{style}");
+        }
+        // A style sheet of another type is not applied.
+        let other = svg(&format!(
+            "<style type=\"text/plain\">.x {{ filter: url(#f) }}</style>{body}"
+        ));
+        assert_eq!(bound_of(&other).unwrap().nodes, base);
     }
 
     #[test]
