@@ -1162,15 +1162,16 @@ fn shutdown_signal() -> impl std::future::Future<Output = ()> {
 /// fixed alignment or a `crop-rect` fused with its resize,
 /// leaves fewer pixels than it has, which is now converted to
 /// sRGB after that resample instead of before it, so its
-/// pixels change, #813; a JPEG whose EXIF stores its
-/// orientation other than as one `SHORT`, or that
-/// kamadak-exif does not read whole, whose copied
-/// orientation under `preserve` now says 1 and whose
-/// reduced-scale decode now goes by the orientation the
-/// decode turns by, #859; and a blurred `pad` of a gray,
-/// 16-bit or float image whose resample frame passes the
-/// output byte limit, which rendered and is now refused,
-/// #834).
+/// pixels change, #813; a source whose EXIF stores its
+/// orientation other than as one `SHORT`, or starts its main
+/// directory inside its header, whose copied orientation
+/// under `preserve` now says 1, and a JPEG whose EXIF stores
+/// it other than as one `SHORT`, or that kamadak-exif does
+/// not read whole, whose reduced-scale decode now goes by the
+/// orientation the decode turns by, #859; and a blurred `pad`
+/// of a gray, 16-bit or float image whose resample frame
+/// passes the output byte limit, which rendered and is now
+/// refused, #834).
 const RENDERING_VERSION: u32 = 10;
 
 /// Fingerprint the configuration that shapes rendered
