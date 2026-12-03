@@ -1225,18 +1225,17 @@ fn pad(
     // cover the canvas and keep the canvas's part of the cover.
     // An RGB8 or RGBA8 frame has only that part computed (issue
     // #806). A frame in any other layout is scaled to the whole
-    // cover first, in its layout, so that cover is checked
-    // here, before the pad allocates anything (issue #784). Pad
-    // never adapts: the canvas is the explicit box, so the fit
-    // inside it uses the box as written.
+    // cover first, in its layout, so that scale is checked
+    // here, before the pad allocates anything (see
+    // [`check_blurred_cover`]). Pad never adapts: the canvas is
+    // the explicit box, so the fit inside it uses the box as
+    // written.
     let fit = fit_in_target(&canvas, false, cap, 1.0, dims, img.color())?.unwrap_or(dims);
     if fill == PadFill::Blur
         && fit != (target_w, target_h)
         && !crate::ai::resample::fills_by_window(img.color())
     {
-        let (cover_w, cover_h) =
-            crate::ai::resample::resize_dimensions(dims.0, dims.1, target_w, target_h, true);
-        check_output_bytes(cover_w, cover_h, img.color())?;
+        check_blurred_cover(dims, (target_w, target_h), img.color())?;
     }
     let backdrop = match fill {
         PadFill::Color(c) => Backdrop::Solid(c),
@@ -1278,6 +1277,33 @@ fn pad(
     let placed = (x, y, fitted.width(), fitted.height());
     place_on(&mut base, fitted, x, y);
     Ok((DynamicImage::ImageRgba8(base), placed))
+}
+
+/// Hold to the byte budget what the image crate allocates to
+/// scale a `dims` image in `layout` to cover a `canvas`, which a
+/// blurred pad does for an image in any layout but RGB8 and
+/// RGBA8: the whole cover, in the image's layout (issue #784),
+/// and before it the frame the crate's resize builds between
+/// its two passes, the cover's height at the image's own width
+/// in four float channels (issue #834, see
+/// [`crate::ai::resample::crate_resize_intermediate`]). That
+/// frame is 16 bytes a pixel at the image's width, so it can
+/// pass the budget where the cover does not: a gray image a
+/// tenth of its cover's width holds more there than in the
+/// whole cover, and so does any image wider than its cover.
+/// Either refusal reads as the other output-byte refusals do,
+/// naming the frame that would pass the budget.
+pub(in crate::engine) fn check_blurred_cover(
+    dims: (u32, u32),
+    canvas: (u32, u32),
+    layout: image::ColorType,
+) -> Result<(), EngineError> {
+    let cover = crate::ai::resample::resize_dimensions(dims.0, dims.1, canvas.0, canvas.1, true);
+    check_output_bytes(cover.0, cover.1, layout)?;
+    match crate::ai::resample::crate_resize_intermediate(dims, cover) {
+        Some((w, h)) => check_output_bytes(w, h, image::ColorType::Rgba32F),
+        None => Ok(()),
+    }
 }
 
 /// Composite `top` over `base` at (x, y): byte for byte

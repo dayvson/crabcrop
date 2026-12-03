@@ -304,3 +304,151 @@ fn a_blurred_pad_whose_whole_cover_fits_renders() {
         );
     }
 }
+
+#[test]
+fn a_blurred_pad_whose_resample_frame_passes_the_byte_limit_is_refused() {
+    // Issue #834: the crate scales a gray, 16-bit or float
+    // image to its cover in two passes, the height first, at
+    // the image's own width and at 16 bytes a pixel whatever
+    // its layout. On a 10000x100 canvas a 1000x2501 8-bit gray
+    // image needs a 10000x25010 cover, 250 MB, inside the
+    // budget, but the frame between the passes is 1000x25010
+    // at 16 bytes a pixel, 400.16 MB. It is refused before the
+    // pad allocates anything, and so is a 1000x3600 16-bit gray
+    // image on a 7000x100 canvas: a 7000x25200 cover of 353 MB,
+    // and a 1000x25200 frame of 403 MB.
+    for (layout, height, canvas, frame_h) in [
+        (image::ColorType::L8, 2501, "10000x100", 25_010),
+        (image::ColorType::L16, 3600, "7000x100", 25_200),
+    ] {
+        let img = DynamicImage::ImageLuma16(image::ImageBuffer::new(1000, height));
+        let img = match layout {
+            image::ColorType::L8 => DynamicImage::ImageLuma8(img.to_luma8()),
+            _ => img,
+        };
+        assert_eq!(
+            refusal(img, &format!("pad:{canvas}:blur")),
+            past_budget(1000, frame_h, 16),
+            "{layout:?}"
+        );
+    }
+    // The bound is the budget itself: a 1000x2500 image on the
+    // 10000x100 canvas builds a 1000x25000 frame, exactly
+    // 400 MB, and is let through; one row more is not. The
+    // whole covers of both fit.
+    use super::resize::check_blurred_cover;
+    let gray = image::ColorType::L8;
+    assert!(check_blurred_cover((1000, 2500), (10000, 100), gray).is_ok());
+    assert_eq!(
+        check_blurred_cover((1000, 2501), (10000, 100), gray)
+            .unwrap_err()
+            .to_string(),
+        past_budget(1000, 25_010, 16)
+    );
+    // A cover of the image's own size is a copy: the crate
+    // builds no frame between passes, so none is held to the
+    // budget. 16384x16000 at 16 bytes a pixel would be 4.2 GB.
+    assert!(check_blurred_cover((16384, 16000), (100, 16000), gray).is_ok());
+    // The whole cover is checked first, and named when it is
+    // the frame past the budget.
+    assert_eq!(
+        check_blurred_cover((5, 2001), (1000, 1000), gray)
+            .unwrap_err()
+            .to_string(),
+        past_budget(1000, 400_200, 1)
+    );
+}
+
+/// A `width` x `height` image in `layout` whose channels vary
+/// across it, so a resample and a blur of it move every value.
+fn gradient(layout: image::ColorType, width: u32, height: u32) -> DynamicImage {
+    let rgba = image::Rgba32FImage::from_fn(width, height, |x, y| {
+        let (u, v) = (x as f32 / width as f32, y as f32 / height as f32);
+        image::Rgba([u, v, (u + v) / 2.0, 1.0 - u * v / 2.0])
+    });
+    let rgba = DynamicImage::ImageRgba32F(rgba);
+    match layout {
+        image::ColorType::L8 => DynamicImage::ImageLuma8(rgba.to_luma8()),
+        image::ColorType::La8 => DynamicImage::ImageLumaA8(rgba.to_luma_alpha8()),
+        image::ColorType::L16 => DynamicImage::ImageLuma16(rgba.to_luma16()),
+        image::ColorType::La16 => DynamicImage::ImageLumaA16(rgba.to_luma_alpha16()),
+        image::ColorType::Rgb16 => DynamicImage::ImageRgb16(rgba.to_rgb16()),
+        image::ColorType::Rgba16 => DynamicImage::ImageRgba16(rgba.to_rgba16()),
+        image::ColorType::Rgb32F => DynamicImage::ImageRgb32F(rgba.to_rgb32f()),
+        image::ColorType::Rgba32F => rgba,
+        other => panic!("no gradient for {other:?}"),
+    }
+}
+
+#[test]
+fn a_blurred_pad_of_a_gray_or_deep_image_within_the_limit_renders_as_it_did() {
+    // The check of issue #834 refuses before anything is
+    // allocated and changes no pixel: blurred pads of gray,
+    // 16-bit and float images within the budget render the
+    // bytes they rendered before it, pinned here as SHA-256 of
+    // the RGBA8 canvas, a wide and a tall canvas for each.
+    use sha2::Digest;
+    let cases = [
+        (
+            image::ColorType::L8,
+            "pad:200x100:blur",
+            "c957cca2a1f0919ab895bb69d82df87f774b76c4ffa6f597152df2d1377ae396",
+        ),
+        (
+            image::ColorType::L8,
+            "pad:60x120:blur",
+            "7d1662e71cd0b81d820344504d3fde685e46f42c5b03078177ee9a96b4320bea",
+        ),
+        (
+            image::ColorType::La8,
+            "pad:200x100:blur",
+            "01aaa8fdaaef678e34958894eb611ea64c1c00dc8c5ed950fc1f8921bee90954",
+        ),
+        (
+            image::ColorType::L16,
+            "pad:200x100:blur",
+            "2b782633adb003b4df3d063334aa78b6b2c3c93a40262afab034c8725386abf9",
+        ),
+        (
+            image::ColorType::L16,
+            "pad:60x120:blur",
+            "368698ef23abe344f4397d110e7867aa385b4213594ecda69884f8e420ce587c",
+        ),
+        (
+            image::ColorType::La16,
+            "pad:200x100:blur",
+            "fc2f5a088cb8b07fe2bb6f561f010ecdb80a0a78ca40168f7166eae87ec04112",
+        ),
+        (
+            image::ColorType::Rgb16,
+            "pad:200x100:blur",
+            "1f93e6dc94e667d8c05f6486406671aab0b289d885d71bbb44a055a68fb0c5a5",
+        ),
+        (
+            image::ColorType::Rgba16,
+            "pad:60x120:blur",
+            "0c9262820b79026d6ddd2cde34f8b3676c621fb1194cd6fad13f1bee242ae84a",
+        ),
+        (
+            image::ColorType::Rgb32F,
+            "pad:200x100:blur",
+            "fb148037d3681536f065d0b45f60bafb406539de9a7c8cd4b00681a55d929b8c",
+        ),
+        (
+            image::ColorType::Rgba32F,
+            "pad:60x120:blur",
+            "4a84c8e2161bf38dccb8fbf6bcc9388773061f2e2b88bb27cf650f0302b1abf4",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (layout, pad, want) in cases {
+        let out = chain(gradient(layout, 64, 48), pad)
+            .unwrap_or_else(|err| panic!("{layout:?} {pad}: {err}"));
+        assert_eq!(out.color(), image::ColorType::Rgba8, "{layout:?} {pad}");
+        let got = hex::encode(sha2::Sha256::digest(out.as_bytes()));
+        if got != want {
+            wrong.push(format!("{layout:?} {pad}: {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
