@@ -319,7 +319,10 @@ async fn a_stuck_disk_and_a_stalled_bucket_queue_the_same_work_however_many_requ
     store.put(KEY, &in_groups(&["a"]));
     shared.put(KEY, &in_groups(&["a"])).await;
     fake.hold_puts.store(true, Ordering::SeqCst);
+    // A stuck disk holds every slot, and the page cache holds
+    // nothing it could serve without one (issue #797).
     let held = DiskSlotsHeld::hold(&store, 32).await;
+    store.set_uncached(true);
     let mut work = Vec::new();
     for n in [4, 16] {
         let mut lookups = tokio::task::JoinSet::new();
@@ -360,7 +363,10 @@ async fn a_request_dropped_before_its_disk_read_leaves_the_write_back_to_the_nex
     let shared = state.shared_store.clone().unwrap();
     store.put(KEY, &tier_test_entry());
     shared.put(KEY, &tier_test_entry()).await;
+    // Every slot held, and nothing in the page cache, so the
+    // lookup waits for a slot (issue #797).
     let held = DiskSlotsHeld::hold(&store, 32).await;
+    store.set_uncached(true);
     poll_lookup_once(&state, KEY, &group_list(&["thumb"]));
     drop(held);
     let (_, status) = lookup_tiers(&state, KEY, &group_list(&["thumb"]))
