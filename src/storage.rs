@@ -873,6 +873,12 @@ pub struct DiskStore {
     /// refuses deletes refuses one per eviction. The boot scan
     /// logs its own in `boot`.
     unlink_log: StallLog,
+    /// Rate-limits the log lines for entries a lookup deleted
+    /// because they do not verify (issue #803). The boot scan
+    /// indexes those by their header, so after a secret
+    /// rotation these lines, not the boot's, say that the
+    /// tier's entries no longer verify.
+    unverified_log: StallLog,
     /// How [`DiskStore::get_cached`] reads, and whether it
     /// still tries (issue #797).
     #[cfg(target_os = "linux")]
@@ -1613,6 +1619,7 @@ impl DiskStore {
             },
             unlinks_failed: AtomicU64::new(0),
             unlink_log: StallLog::new("entry file deletes failed"),
+            unverified_log: StallLog::new("entry files that do not verify deleted by lookups"),
             #[cfg(target_os = "linux")]
             cached_reads: CachedReads::default(),
             #[cfg(test)]
@@ -2730,8 +2737,9 @@ impl DiskStore {
     /// never served, and so is one that does not verify,
     /// which the boot scan indexes by its header alone (issue
     /// #803): its record goes with its charge, and its file
-    /// is deleted. Recency is left alone: only a hit that
-    /// serves counts as a use (see [`DiskStore::learn_hit`]).
+    /// is deleted, which is logged at a limited rate. Recency
+    /// is left alone: only a hit that serves counts as a use
+    /// (see [`DiskStore::learn_hit`]).
     pub fn get_with_id(&self, key: &str) -> Option<(CachedImage, u64)> {
         if self.max_bytes == 0 {
             return None;
@@ -2743,8 +2751,24 @@ impl DiskStore {
         };
         let path = self.file_for(&stem);
         let data = read_capped(&path, self.max_bytes);
+        // Whether the file is this key's entry by its header but
+        // its MAC does not verify: forged, or written under an
+        // earlier secret (issue #803).
+        let mut unverified = false;
         let parsed = match self.held(OpKind::Read, &path) {
-            Ok(()) => data.and_then(|data| parse_entry(&data, &self.entry_key)),
+            Ok(()) => data.and_then(|data| {
+                let parsed = parse_entry(&data, &self.entry_key);
+                unverified = parsed.is_none()
+                    && parse_header_bytes(&data, data.len()).is_some_and(|header| {
+                        header.key == key
+                            && !verify_entry_mac(
+                                &self.entry_key,
+                                &data[header.covered_start..],
+                                &header.mac,
+                            )
+                    });
+                parsed
+            }),
             Err(_) => None,
         };
         let mut inner = self.inner.lock().unwrap();
@@ -2761,7 +2785,15 @@ impl DiskStore {
                 drop(inner);
                 if let Some(stem) = claimed {
                     let _claim = FileClaim::inline(self, key);
-                    self.unlink(&self.file_for(&stem));
+                    if self.unlink(&self.file_for(&stem))
+                        && unverified
+                        && let Some(line) = self.unverified_log.note_now(&format!(
+                            "a lookup deleted {}: it does not verify under this server's secret",
+                            path.display()
+                        ))
+                    {
+                        stderr_line!("{line}");
+                    }
                 }
                 None
             }
@@ -10096,6 +10128,53 @@ mod tests {
                 );
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lookup_that_deletes_an_entry_that_does_not_verify_logs_it_at_a_limited_rate() {
+        // Issue #803 review: the boot scan deleted the entries that
+        // do not verify, counted them in its line and logged them.
+        // It indexes them by their header now, so the lookup that
+        // deletes one logs it instead, the first at once and then
+        // at most one line every 10 seconds with a count of the
+        // rest. A file that is not an entry stays silent at a
+        // lookup, as it was: the boot scan deletes those.
+        let dir = temp_dir("unverified-logged");
+        let payload = [7u8; 300];
+        let keys: Vec<String> = ["forged", "stale", "cut", "good"]
+            .map(String::from)
+            .to_vec();
+        left_by_a_previous_run(&dir, &keys, &payload);
+        let file = |key: &str| dir.join(format!("{}.bin", key_stem(key)));
+        forge_payload(&file("forged"));
+        let earlier = crate::url::entry_key(b"an earlier storage secret");
+        rewrite_in_place(
+            &file("stale"),
+            &serialize_entry("stale", &image(&payload), &earlier),
+        );
+        let store = DiskStore::open(&dir, 1_000_000, test_entry_key()).unwrap();
+        assert_eq!(store.scan_report().entries, 4);
+        let cut = std::fs::read(file("cut")).unwrap();
+        rewrite_in_place(&file("cut"), &cut[..cut.len() - 1]);
+        let log = &store.unverified_log;
+        assert!(store.get("cut").is_none());
+        assert!(!file("cut").exists());
+        assert_eq!(log.next_line_ms.load(Ordering::Relaxed), 0, "not logged");
+        assert!(store.get("forged").is_none());
+        let first = log.next_line_ms.load(Ordering::Relaxed);
+        assert!(first > 0, "the first is logged at once");
+        assert_eq!(log.since.load(Ordering::Relaxed), 0);
+        assert!(store.get("stale").is_none());
+        assert_eq!(log.since.load(Ordering::Relaxed), 1, "counted for the next");
+        assert_eq!(
+            log.note(first, "a lookup deleted f").unwrap(),
+            "result storage: a lookup deleted f; 1 more entry files that do not verify \
+             deleted by lookups since the last line"
+        );
+        assert!(!file("forged").exists() && !file("stale").exists());
+        assert_eq!(store.get("good").unwrap().bytes.as_ref(), &payload);
+        assert_eq!((store.errors(), store.unlinks_failed()), (0, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
