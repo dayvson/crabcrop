@@ -2949,8 +2949,8 @@ fn an_orientation_held_off_spec_turns_and_resets_as_the_decode_reads_it() {
     // kamadak-exif reads: the same pixels at full size and at
     // reduced scale, where the first look must read that same
     // value to let the request through, and under `preserve`
-    // a copied EXIF whose every orientation value is 1, in
-    // either byte order. An 800x400 picture turned to 400x800
+    // a copied EXIF whose every orientation entry is one SHORT
+    // of 1, in either byte order. An 800x400 picture turned to 400x800
     // takes a reduced-scale 100x200 at a half, which the look
     // would turn down if it read the picture upright; one left
     // as stored takes a reduced-scale 200x100, which it would
@@ -2994,10 +2994,10 @@ fn an_orientation_held_off_spec_turns_and_resets_as_the_decode_reads_it() {
                 let (got, carried) = pixels(&file, remainder);
                 let (want, _) = pixels(&standard, remainder);
                 assert!(got == want, "{name}: {remainder} renders other pixels");
-                let values = fixture::orientation_values(&carried);
+                let entries = fixture::orientation_entries(&carried);
                 assert!(
-                    !values.is_empty() && values.iter().all(|&v| v == 1),
-                    "{name}: {remainder} carries orientation {values:?}"
+                    entries.len() == orientations.len() && entries.iter().all(|&e| e == (3, 1, 1)),
+                    "{name}: {remainder} carries orientation {entries:?}"
                 );
             }
         }
