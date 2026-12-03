@@ -48,9 +48,10 @@ pub(in crate::engine) fn check_output_pixels(width: u32, height: u32) -> Result<
 /// [`MAX_OUTPUT_BYTES`], before anything allocates it (issue
 /// #784). An 8-bit layout holds four bytes a pixel at most, so
 /// a frame within the pixel budget is within this one: it
-/// binds on 16-bit color and float frames, and on a frame no
+/// binds on 16-bit color and float frames, and on the frames no
 /// pixel check holds, the whole cover a blurred pad scales a
-/// gray, 16-bit or float image to. The refusal starts
+/// gray, 16-bit or float image to and the float frame the
+/// scale builds on the way (issue #834). The refusal starts
 /// `requested output WxH`, as the pixel budget's does, so a
 /// hinted DPR factor steps down from it.
 pub(in crate::engine) fn check_output_bytes(

@@ -349,6 +349,15 @@ impl TiffOrder {
         }
     }
 
+    /// An unsigned integer of `size` bytes (1, 2 or 4) at `off`.
+    fn uint(self, tiff: &[u8], off: usize, size: usize) -> Option<u32> {
+        match size {
+            1 => tiff.get(off).copied().map(u32::from),
+            2 => self.u16(tiff, off).map(u32::from),
+            _ => self.u32(tiff, off),
+        }
+    }
+
     /// The offset of IFD0, which lies past the header.
     fn ifd0(self, tiff: &[u8]) -> Option<usize> {
         self.u32(tiff, 4)
@@ -356,22 +365,56 @@ impl TiffOrder {
             .filter(|&ifd0| ifd0 >= TIFF_HEADER_BYTES)
     }
 
+    /// The offset of IFD0 as kamadak-exif, the decode's EXIF
+    /// reader, takes it: any but 0, one inside the header too.
+    fn ifd0_as_read(self, tiff: &[u8]) -> Option<usize> {
+        self.u32(tiff, 4)
+            .filter(|&ifd0| ifd0 != 0)
+            .map(|ifd0| ifd0 as usize)
+    }
+
     /// The entries of the IFD at `ifd`, up to the first one
     /// the stream does not hold whole.
     fn entries(self, tiff: &[u8], ifd: usize) -> Vec<IfdEntry> {
+        self.entry_iter(tiff, ifd).collect()
+    }
+
+    /// [`TiffOrder::entries`], read one at a time, allocating
+    /// nothing.
+    fn entry_iter(self, tiff: &[u8], ifd: usize) -> impl Iterator<Item = IfdEntry> + '_ {
         let count = self.u16(tiff, ifd).unwrap_or(0) as usize;
-        (0..count)
-            .map_while(|i| {
-                let pos = ifd.checked_add(2 + 12 * i)?;
-                tiff.get(pos..pos.checked_add(12)?)?;
-                Some(IfdEntry {
-                    pos,
-                    tag: self.u16(tiff, pos)?,
-                    kind: self.u16(tiff, pos + 2)?,
-                    count: self.u32(tiff, pos + 4)?,
-                })
+        (0..count).map_while(move |i| {
+            let pos = ifd.checked_add(2 + 12 * i)?;
+            tiff.get(pos..pos.checked_add(12)?)?;
+            Some(IfdEntry {
+                pos,
+                tag: self.u16(tiff, pos)?,
+                kind: self.u16(tiff, pos + 2)?,
+                count: self.u32(tiff, pos + 4)?,
             })
-            .collect()
+        })
+    }
+
+    /// Where the values of `e` start, how many bytes they
+    /// take in all and the size of one, for an entry of a
+    /// type kamadak-exif reads as an unsigned integer: BYTE,
+    /// SHORT or LONG. They are in the entry when they fit in
+    /// its four bytes, and otherwise at the offset it names.
+    /// `None` for any other type.
+    fn uint_values(self, tiff: &[u8], e: &IfdEntry) -> Option<(usize, usize, usize)> {
+        let size: usize = match e.kind {
+            1 => 1,
+            3 => 2,
+            4 => 4,
+            _ => return None,
+        };
+        let len = size.checked_mul(e.count as usize)?;
+        let at = if len <= 4 {
+            e.pos + 8
+        } else {
+            self.u32(tiff, e.pos + 8)? as usize
+        };
+        Some((at, len, size))
     }
 
     /// Where the IFD at `ifd` keeps its next-IFD offset, when
@@ -423,36 +466,208 @@ impl TiffOrder {
     }
 }
 
-/// Rewrite the Orientation tag (0x0112) of a TIFF stream to
-/// 1, in place. The pixels a preserved EXIF describes were
-/// already rotated at decode; copying the original value
-/// would make every viewer rotate them a second time. Any
+/// The EXIF Orientation tag.
+const ORIENTATION: u16 = 0x0112;
+
+/// The EXIF orientation of a TIFF stream as kamadak-exif reads
+/// it for the decode's turn (`engine::decode::exif_orientation`),
+/// read without allocating, for the reduced-scale decode's first
+/// look at a JPEG (issue #859). kamadak-exif reads nothing from a
+/// stream with a fault in any IFD it walks ([`exif_reads`]), keeps
+/// the last of a tag that IFD0 holds twice, and reads a BYTE,
+/// SHORT or LONG alike: so this is IFD0's last Orientation entry,
+/// whatever its type, and that entry's first value when its type
+/// is one of those three and it has one, on a stream kamadak-exif
+/// reads. IFD0 is where the header puts it, inside the header too,
+/// as kamadak-exif takes it.
+pub(crate) fn tiff_orientation(tiff: &[u8]) -> Option<u32> {
+    let order = TiffOrder::of(tiff)?;
+    if !exif_reads(order, tiff) {
+        return None;
+    }
+    let ifd0 = order.ifd0_as_read(tiff)?;
+    let last = order
+        .entry_iter(tiff, ifd0)
+        .filter(|e| e.tag == ORIENTATION)
+        .last()?;
+    let (at, len, size) = order.uint_values(tiff, &last)?;
+    if len == 0 {
+        return None;
+    }
+    tiff.get(at..at.checked_add(len)?)?;
+    order.uint(tiff, at, size)
+}
+
+/// The most IFDs kamadak-exif reads in IFD0's chain, IFD0
+/// included: it refuses a stream whose chain is longer.
+const EXIF_CHAIN_IFDS: usize = 8;
+
+/// The most IFDs [`exif_reads`] keeps track of: IFD0 and the
+/// IFDs chained after it, and the Exif, GPS and
+/// Interoperability IFDs they point to. A camera writes five.
+const EXIF_WALK_IFDS: usize = 64;
+
+/// The IFDs kamadak-exif follows a pointer from: IFD0 and those
+/// chained after it to an Exif IFD (0x8769) or a GPS IFD
+/// (0x8825), an Exif IFD to an Interoperability IFD (0xA005).
+#[derive(Clone, Copy)]
+enum IfdKind {
+    Tiff,
+    Exif,
+    Other,
+}
+
+/// Whether kamadak-exif reads `tiff` at all, read without
+/// allocating. It refuses a whole stream for one fault in any
+/// IFD it walks, and the decode then turns nothing. It walks
+/// IFD0 and the IFDs chained after it ([`EXIF_CHAIN_IFDS`]),
+/// and the IFDs their pointers name ([`IfdKind`]), and refuses
+/// a stream where one of those IFDs, an entry of it, its link
+/// to the next or an entry's values run past the end; where a
+/// pointer is not a BYTE, SHORT or LONG with a value; where an
+/// IFD a pointer names links to another; where an IFD is
+/// walked a second time; and where the chain is longer. This
+/// walks the same way. A stream of more IFDs than
+/// [`EXIF_WALK_IFDS`] is taken as not read.
+fn exif_reads(order: TiffOrder, tiff: &[u8]) -> bool {
+    let mut walk = ExifWalk {
+        order,
+        tiff,
+        walked: [0; EXIF_WALK_IFDS],
+        count: 0,
+    };
+    let Some(mut next) = order.u32(tiff, 4) else {
+        return false;
+    };
+    for _ in 0..EXIF_CHAIN_IFDS {
+        if next == 0 {
+            return true;
+        }
+        match walk.ifd(next as usize, IfdKind::Tiff) {
+            Some(link) => next = link,
+            None => return false,
+        }
+    }
+    next == 0
+}
+
+/// The IFDs [`exif_reads`] has walked.
+struct ExifWalk<'a> {
+    order: TiffOrder,
+    tiff: &'a [u8],
+    walked: [usize; EXIF_WALK_IFDS],
+    count: usize,
+}
+
+impl ExifWalk<'_> {
+    /// Walk the IFD at `at`, with the IFDs its pointers name, as
+    /// kamadak-exif does: its link to the next IFD, or `None`
+    /// where kamadak-exif refuses the stream.
+    fn ifd(&mut self, at: usize, kind: IfdKind) -> Option<u32> {
+        let (order, tiff) = (self.order, self.tiff);
+        let count = order.u16(tiff, at)?;
+        if self.count == EXIF_WALK_IFDS || self.walked[..self.count].contains(&at) {
+            return None;
+        }
+        self.walked[self.count] = at;
+        self.count += 1;
+        let mut pos = at + 2;
+        for _ in 0..count {
+            tiff.get(pos..pos.checked_add(12)?)?;
+            let tag = order.u16(tiff, pos)?;
+            let field_type = order.u16(tiff, pos + 2)?;
+            let values = order.u32(tiff, pos + 4)?;
+            let len = exif_type_size(field_type).checked_mul(values as usize)?;
+            let data = if len <= 4 {
+                pos + 8
+            } else {
+                order.u32(tiff, pos + 8)? as usize
+            };
+            tiff.get(data..data.checked_add(len)?)?;
+            let child = match (kind, tag) {
+                (IfdKind::Tiff, 0x8769) => Some(IfdKind::Exif),
+                (IfdKind::Tiff, 0x8825) | (IfdKind::Exif, 0xA005) => Some(IfdKind::Other),
+                _ => None,
+            };
+            if let Some(child) = child {
+                // A pointer is its first value, as a BYTE, SHORT
+                // or LONG.
+                let size = match field_type {
+                    1 => 1,
+                    3 => 2,
+                    4 => 4,
+                    _ => return None,
+                };
+                if values == 0 || self.ifd(order.uint(tiff, data, size)? as usize, child)? != 0 {
+                    return None;
+                }
+            }
+            pos += 12;
+        }
+        order.u32(tiff, pos)
+    }
+}
+
+/// The size of one value of a TIFF type as kamadak-exif takes
+/// it: 0 for a type it does not know, the IFD type (13) among
+/// them, whose values it never looks for.
+fn exif_type_size(kind: u16) -> usize {
+    match kind {
+        13 => 0,
+        _ => tiff_type_size(kind).unwrap_or(0),
+    }
+}
+
+/// Rewrite the orientation of a TIFF stream to 1, in place.
+/// The pixels a preserved EXIF describes were already turned
+/// at decode, by the orientation kamadak-exif reads (see
+/// [`tiff_orientation`]); copying it as it was would make a
+/// viewer turn them a second time. The EXIF standard writes
+/// one Orientation entry (0x0112) in IFD0, one SHORT, but a
+/// file can hold it as another type, with more than one value,
+/// or twice, and readers take those differently: the decode
+/// reads the last entry when it is a BYTE, SHORT or LONG, and
+/// Pillow, ImageMagick and FFmpeg turn by a signed or
+/// fractional one too (issue #859). So every IFD0 Orientation
+/// entry, whatever its type, becomes one SHORT of value 1,
+/// written in the entry's own type, count and value fields:
+/// nothing at an offset an entry names is written, and an
+/// entry that is one SHORT already has only its value
+/// written. IFD0 is where kamadak-exif takes it, inside the
+/// header too, though the header itself is never written. Any
 /// inconsistency leaves the stream untouched.
 pub fn patch_tiff_orientation(tiff: &mut [u8]) {
     let Some(order) = TiffOrder::of(tiff) else {
         return;
     };
-    let Some(ifd0) = order.ifd0(tiff) else {
+    let Some(ifd0) = order.ifd0_as_read(tiff) else {
         return;
     };
-    let orientation = order
-        .entries(tiff, ifd0)
-        .into_iter()
-        .find(|e| e.tag == 0x0112 && e.kind == 3 && e.count == 1);
-    // The value sits in the first two bytes of the
-    // four-byte value field, in stream endianness.
-    if let Some(e) = orientation {
+    for e in order.entries(tiff, ifd0) {
+        // The header is never written.
+        if e.tag != ORIENTATION || e.pos < TIFF_HEADER_BYTES {
+            continue;
+        }
+        if (e.kind, e.count) != (3, 1) {
+            order.put_u16(tiff, e.pos + 2, 3);
+            order.put_u32(tiff, e.pos + 4, 1);
+            order.put_u32(tiff, e.pos + 8, 0);
+        }
+        // The value sits in the first two bytes of the
+        // four-byte value field, in stream endianness.
         order.put_u16(tiff, e.pos + 8, 1);
     }
 }
 
 /// Prepare a source's EXIF for a preserved copy: the
-/// orientation goes to 1 ([`patch_tiff_orientation`]) and
-/// the previews go ([`strip_tiff_thumbnails`]). The JPEG,
-/// PNG and HEIC paths all call this.
+/// previews go ([`strip_tiff_thumbnails`]) and the
+/// orientation goes to 1 ([`patch_tiff_orientation`]). The
+/// JPEG, PNG and HEIC paths all call this. The previews go
+/// first, so the reset runs on IFD0 as the copy keeps it and
+/// every Orientation entry the copy carries says 1.
 pub fn sanitize_preserved_exif(tiff: &mut Vec<u8>) {
-    patch_tiff_orientation(tiff);
     strip_tiff_thumbnails(tiff);
+    patch_tiff_orientation(tiff);
 }
 
 /// The most IFDs followed past IFD0. EXIF defines one, IFD1,
@@ -1396,6 +1611,31 @@ pub(crate) mod fixture {
             }
         }
 
+        /// An entry of field type `kind` holding `values`, each
+        /// written as an integer of that type's size: one byte
+        /// for a BYTE (1) or SBYTE (6), two for a SHORT (3) or
+        /// SSHORT (8), and four for any other type. A RATIONAL
+        /// (5) or SRATIONAL (10) takes two of `values`, its
+        /// numerator and its denominator, for each of its own,
+        /// and a FLOAT (11) the bits of each.
+        pub fn uints(&self, tag: u16, kind: u16, values: &[u32]) -> Entry {
+            let data = values
+                .iter()
+                .flat_map(|&v| match kind {
+                    1 | 6 => vec![v as u8],
+                    3 | 8 => self.u16(v as u16).to_vec(),
+                    _ => self.u32(v).to_vec(),
+                })
+                .collect();
+            let per = if matches!(kind, 5 | 10) { 2 } else { 1 };
+            Entry {
+                tag,
+                kind,
+                count: (values.len() / per) as u32,
+                data,
+            }
+        }
+
         pub fn undefined(&self, tag: u16, data: &[u8]) -> Entry {
             Entry {
                 tag,
@@ -1585,6 +1825,192 @@ pub(crate) mod fixture {
         hay.windows(needle.len()).any(|w| w == needle)
     }
 
+    /// An IFD0 Orientation entry (0x0112): a field type and its
+    /// values.
+    pub type Orientation<'a> = (u16, &'a [u32]);
+
+    /// IFD0 Orientation entries, named: one SHORT, as the EXIF
+    /// standard writes it, and the forms files hold otherwise
+    /// (issue #859).
+    pub const ORIENTATIONS: &[(&str, &[Orientation<'static>])] = &[
+        ("SHORT 6", &[(3, &[6])]),
+        ("BYTE 6", &[(1, &[6])]),
+        ("LONG 6", &[(4, &[6])]),
+        ("SHORT 6 1 in the entry", &[(3, &[6, 1])]),
+        ("SHORT 6 1 1 past the table", &[(3, &[6, 1, 1])]),
+        ("LONG 6 1 past the table", &[(4, &[6, 1])]),
+        ("BYTE 6 1 1 1 1 past the table", &[(1, &[6, 1, 1, 1, 1])]),
+        ("SHORT 1, then SHORT 6", &[(3, &[1]), (3, &[6])]),
+        ("SHORT 6, then SHORT 1", &[(3, &[6]), (3, &[1])]),
+        ("BYTE 1, then LONG 6", &[(1, &[1]), (4, &[6])]),
+        ("SHORT 6, then SSHORT 6", &[(3, &[6]), (8, &[6])]),
+        ("SSHORT 6", &[(8, &[6])]),
+        ("SBYTE 6", &[(6, &[6])]),
+        ("SLONG 6", &[(9, &[6])]),
+        ("RATIONAL 6/1", &[(5, &[6, 1])]),
+        ("FLOAT 6.0", &[(11, &[0x40C0_0000])]),
+        ("SHORT with no value", &[(3, &[])]),
+    ];
+
+    /// A TIFF stream in that byte order whose IFD0 holds a
+    /// Make entry and then `orientations`, as
+    /// [`ORIENTATIONS`] lists them.
+    pub fn with_orientations(little: bool, orientations: &[Orientation<'_>]) -> Vec<u8> {
+        let mut t = Tiff::new(little);
+        let mut entries = vec![t.ascii(0x010F, "Crabcrop")];
+        entries.extend(
+            orientations
+                .iter()
+                .map(|(kind, values)| t.uints(0x0112, *kind, values)),
+        );
+        t.ifd(&entries, 0);
+        t.bytes
+    }
+
+    /// Changes to the stream [`exif_with`] builds, named, and
+    /// whether kamadak-exif still reads the stream after each:
+    /// it refuses a whole stream for one fault in any IFD it
+    /// walks (issue #859).
+    pub const EXIF_FAULTS: &[(&str, bool)] = &[
+        ("none", true),
+        ("eight IFDs in the chain", true),
+        ("nine IFDs in the chain", false),
+        ("IFD1 past the end", false),
+        ("IFD1 linking back to IFD0", false),
+        ("IFD1's link cut off", false),
+        ("an IFD0 value past the end", false),
+        ("an Exif pointer past the end", false),
+        ("an Exif pointer stored as an SSHORT", false),
+        ("an Exif pointer with no value", false),
+        ("an Exif IFD linking to another", false),
+        ("an Exif IFD value past the end", false),
+        ("an Interoperability pointer past the end", false),
+        ("a GPS pointer to the Exif IFD", false),
+    ];
+
+    /// A TIFF stream laid out as a camera writes one: IFD0 with
+    /// a Make, the orientation as one SHORT 6, and pointers to
+    /// an Exif IFD (which holds a 0x0112 of its own, not an
+    /// orientation, and a pointer to an Interoperability IFD)
+    /// and a GPS IFD, then IFD1 with a JPEG thumbnail, with the
+    /// change [`EXIF_FAULTS`] names as `fault`.
+    pub fn exif_with(little: bool, fault: &str) -> Vec<u8> {
+        let mut t = Tiff::new(little);
+        let exif_pointer = match fault {
+            "an Exif pointer stored as an SSHORT" => t.uints(0x8769, 8, &[0]),
+            "an Exif pointer with no value" => t.uints(0x8769, 4, &[]),
+            _ => t.long(0x8769, 0),
+        };
+        let ifd0 = [
+            t.ascii(0x010F, "Crabcrop"),
+            t.short(0x0112, 6),
+            exif_pointer,
+            t.long(0x8825, 0),
+        ];
+        let (ifd0_at, ifd0_fields) = t.ifd(&ifd0, 0);
+        let exif = [
+            t.undefined(0x9000, b"0232"),
+            t.undefined(0x9286, b"ASCII\0\0\0comment"),
+            t.long(0xA005, 0),
+            t.short(0x0112, 1),
+        ];
+        let (exif_at, exif_fields) = t.ifd(&exif, 0);
+        let interop = [t.ascii(0x0001, "R98")];
+        let (interop_at, _) = t.ifd(&interop, 0);
+        let gps = [t.uints(0x0000, 1, &[2, 3, 0, 0])];
+        let (gps_at, _) = t.ifd(&gps, 0);
+        let thumbnail = b"\xFF\xD8thumbnail\xFF\xD9";
+        let thumbnail_at = t.append(thumbnail);
+        let ifd1 = [
+            t.short(0x0103, 6),
+            t.long(0x0201, thumbnail_at),
+            t.long(0x0202, thumbnail.len() as u32),
+        ];
+        let (ifd1_at, _) = t.ifd(&ifd1, 0);
+        let ifd0_link = ifd0_at as usize + 2 + 12 * ifd0.len();
+        let ifd1_link = ifd1_at as usize + 2 + 12 * ifd1.len();
+        t.set_u32(ifd0_fields[2], exif_at);
+        t.set_u32(ifd0_fields[3], gps_at);
+        t.set_u32(exif_fields[2], interop_at);
+        t.set_u32(ifd0_link, ifd1_at);
+        let past = t.bytes.len() as u32 + 64;
+        match fault {
+            "eight IFDs in the chain" | "nine IFDs in the chain" => {
+                let more = if fault.starts_with("eight") { 6 } else { 7 };
+                let mut link = ifd1_link;
+                for _ in 0..more {
+                    let (at, _) = t.ifd(&[], 0);
+                    t.set_u32(link, at);
+                    link = at as usize + 2;
+                }
+            }
+            "IFD1 past the end" => t.set_u32(ifd0_link, past),
+            "IFD1 linking back to IFD0" => t.set_u32(ifd1_link, ifd0_at),
+            "IFD1's link cut off" => t.bytes.truncate(ifd1_link + 2),
+            "an IFD0 value past the end" => t.set_u32(ifd0_fields[0], past),
+            "an Exif pointer past the end" => t.set_u32(ifd0_fields[2], past),
+            "an Exif IFD linking to another" => {
+                t.set_u32(exif_at as usize + 2 + 12 * exif.len(), gps_at)
+            }
+            "an Exif IFD value past the end" => t.set_u32(exif_fields[1], past),
+            "an Interoperability pointer past the end" => t.set_u32(exif_fields[2], past),
+            "a GPS pointer to the Exif IFD" => t.set_u32(ifd0_fields[3], exif_at),
+            _ => {}
+        }
+        t.bytes
+    }
+
+    /// A TIFF stream whose IFD0 starts at `at`, inside the
+    /// 8-byte header, which kamadak-exif reads: the header's
+    /// bytes give its count and its first entry, and its
+    /// second entry is the orientation as one SHORT 6. `None`
+    /// where the header's bytes give IFD0 fewer than two
+    /// entries.
+    pub fn ifd0_in_header(little: bool, at: usize) -> Option<Vec<u8>> {
+        let t = Tiff::new(little);
+        let mut bytes = t.bytes.clone();
+        bytes[4..8].copy_from_slice(&t.u32(at as u32));
+        let count = order_u16(&bytes, at)? as usize;
+        if count < 2 {
+            return None;
+        }
+        bytes.resize(at + 2 + 12 * count + 4, 0);
+        let entry = at + 2 + 12;
+        bytes[entry..entry + 2].copy_from_slice(&t.u16(0x0112));
+        bytes[entry + 2..entry + 4].copy_from_slice(&t.u16(3));
+        bytes[entry + 4..entry + 8].copy_from_slice(&t.u32(1));
+        bytes[entry + 8..entry + 10].copy_from_slice(&t.u16(6));
+        Some(bytes)
+    }
+
+    /// The orientation the decode's EXIF reader, kamadak-exif,
+    /// reads from a TIFF stream, as
+    /// `engine::decode::exif_orientation` reads a JPEG's.
+    pub fn read_orientation(tiff: &[u8]) -> Option<u32> {
+        let exif = exif::Reader::new().read_raw(tiff.to_vec()).ok()?;
+        let field = exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?;
+        field.value.get_uint(0)
+    }
+
+    /// The type, the count and the first two bytes of the value
+    /// field, read as a SHORT, of every IFD0 Orientation entry,
+    /// in order, as the stream holds them: `(3, 1, 1)` for an
+    /// entry the reset wrote.
+    pub fn orientation_entries(tiff: &[u8]) -> Vec<(u16, u32, u16)> {
+        let Some(order) = super::TiffOrder::of(tiff) else {
+            return Vec::new();
+        };
+        let Some(ifd0) = order.ifd0_as_read(tiff) else {
+            return Vec::new();
+        };
+        order
+            .entries(tiff, ifd0)
+            .iter()
+            .filter(|e| e.tag == super::ORIENTATION)
+            .map(|e| (e.kind, e.count, order.u16(tiff, e.pos + 8).unwrap_or(0)))
+            .collect()
+    }
+
     /// The EXIF TIFF stream an encoded JPEG (APP1) or PNG
     /// (`eXIf`) carries, read from its segments as is.
     pub fn carried_exif(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -1741,6 +2167,153 @@ mod tests {
         let mut junk = vec![1u8, 2, 3];
         patch_tiff_orientation(&mut junk);
         assert_eq!(junk, [1, 2, 3]);
+    }
+
+    #[test]
+    fn the_orientation_read_and_reset_follow_the_decode_s_exif_reader() {
+        // Issue #859: the decode turns a file by the
+        // orientation kamadak-exif reads, IFD0's last
+        // Orientation entry as a BYTE, SHORT or LONG. The
+        // reduced-scale decode's first look reads that same
+        // value without allocating. A preserved copy comes out
+        // with every IFD0 Orientation entry, whatever its type,
+        // count or values, as one SHORT of 1, which every
+        // reader takes as upright, in either byte order. Only
+        // those entries' type, count and value fields change,
+        // and an entry already one SHORT has only its value
+        // written.
+        for little in [true, false] {
+            for (name, orientations) in fixture::ORIENTATIONS {
+                let name = format!("{name}, little {little}");
+                let tiff = fixture::with_orientations(little, orientations);
+                let read = fixture::read_orientation(&tiff);
+                assert_eq!(tiff_orientation(&tiff), read, "{name}");
+                let mut copy = tiff.clone();
+                sanitize_preserved_exif(&mut copy);
+                assert_eq!(copy.len(), tiff.len(), "{name}");
+                let entries = fixture::orientation_entries(&copy);
+                assert_eq!(entries.len(), orientations.len(), "{name}");
+                assert!(
+                    entries.iter().all(|&e| e == (3, 1, 1)),
+                    "{name}: {entries:?}"
+                );
+                assert_eq!(fixture::read_orientation(&copy), Some(1), "{name}");
+                assert_eq!(tiff_orientation(&copy), Some(1), "{name}");
+                let order = TiffOrder::of(&tiff).unwrap();
+                let entries = order.entries(&tiff, 8);
+                for i in (0..tiff.len()).filter(|&i| copy[i] != tiff[i]) {
+                    let owner = entries.iter().find(|e| {
+                        let fields = if (e.kind, e.count) == (3, 1) {
+                            e.pos + 8..e.pos + 10
+                        } else {
+                            e.pos + 2..e.pos + 12
+                        };
+                        e.tag == ORIENTATION && fields.contains(&i)
+                    });
+                    assert!(owner.is_some(), "{name}: byte {i} changed");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_orientation_read_follows_the_decode_s_exif_reader_whole() {
+        // kamadak-exif refuses a whole stream for one fault in
+        // any IFD it walks, IFD0's chain and the Exif, GPS and
+        // Interoperability IFDs, and the decode then turns
+        // nothing; it reads IFD0 wherever the header puts it,
+        // inside the header too. The first look reads an
+        // orientation from exactly the streams it reads, so a
+        // fault outside IFD0 never makes it read one the decode
+        // does not turn by (issue #859).
+        for little in [true, false] {
+            for &(fault, reads) in fixture::EXIF_FAULTS {
+                let name = format!("{fault}, little {little}");
+                let tiff = fixture::exif_with(little, fault);
+                let read = fixture::read_orientation(&tiff);
+                assert_eq!(read, reads.then_some(6), "{name}");
+                assert_eq!(tiff_orientation(&tiff), read, "{name}");
+            }
+        }
+        let mut in_header = 0;
+        for little in [true, false] {
+            for at in 1..TIFF_HEADER_BYTES {
+                let Some(tiff) = fixture::ifd0_in_header(little, at) else {
+                    continue;
+                };
+                in_header += 1;
+                let name = format!("IFD0 at {at}, little {little}");
+                assert_eq!(fixture::read_orientation(&tiff), Some(6), "{name}");
+                assert_eq!(tiff_orientation(&tiff), Some(6), "{name}");
+                let mut copy = tiff.clone();
+                sanitize_preserved_exif(&mut copy);
+                assert_eq!(fixture::read_orientation(&copy), Some(1), "{name}");
+                assert_eq!(
+                    copy[..TIFF_HEADER_BYTES],
+                    tiff[..TIFF_HEADER_BYTES],
+                    "{name}"
+                );
+            }
+        }
+        assert_eq!(in_header, 8, "the IFD0 offsets inside the header that read");
+    }
+
+    #[test]
+    fn the_orientation_reset_writes_nothing_at_the_offset_an_entry_names() {
+        // An Orientation entry whose values do not fit in it
+        // names an offset, which a file can point anywhere: at
+        // IFD0's own count or its link to IFD1, at the
+        // uncompressed preview's byte count, at IFD1's table,
+        // into the header. The reset writes the entry itself,
+        // never there, so the copy is the stream the preview
+        // strip leaves with only that entry changed, and it
+        // still reads, with the preview gone whole and the
+        // orientation 1.
+        for little in [true, false] {
+            for (kind, values) in [(3, &[6, 6, 6][..]), (4, &[6, 6]), (1, &[6, 6, 6, 6, 6])] {
+                for target in ["count", "link", "byte count", "IFD1", "header"] {
+                    let name = format!("{kind} {values:?} at the {target}, little {little}");
+                    let mut t = fixture::Tiff::new(little);
+                    let make = t.ascii(0x010F, "Crabcrop");
+                    let orientation = t.uints(0x0112, kind, values);
+                    let (ifd0, fields) = t.ifd(&[make, orientation], 0);
+                    let preview = b"UNCOMPRESSED-PREVIEW-PIXELS-0123456789".as_slice();
+                    let strip = t.append(preview);
+                    let entries = [
+                        t.short(0x0103, 1),
+                        t.long(0x0111, strip),
+                        t.long(0x0117, preview.len() as u32),
+                    ];
+                    let (ifd1, ifd1_fields) = t.ifd(&entries, 0);
+                    let link = ifd0 as usize + 2 + 12 * 2;
+                    t.set_u32(link, ifd1);
+                    let aim = match target {
+                        "count" => ifd0 as usize,
+                        "link" => link,
+                        "byte count" => ifd1_fields[2],
+                        "IFD1" => ifd1 as usize,
+                        _ => 2,
+                    };
+                    t.set_u32(fields[1], aim as u32);
+                    let tiff = t.bytes.clone();
+                    let mut stripped = tiff.clone();
+                    strip_tiff_thumbnails(&mut stripped);
+                    let mut copy = tiff.clone();
+                    sanitize_preserved_exif(&mut copy);
+                    assert_eq!(copy.len(), stripped.len(), "{name}");
+                    let entry = ifd0 as usize + 2 + 12;
+                    for i in (0..copy.len()).filter(|&i| copy[i] != stripped[i]) {
+                        assert!(
+                            (entry + 2..entry + 12).contains(&i),
+                            "{name}: byte {i} changed"
+                        );
+                    }
+                    assert!(!fixture::contains(&copy, preview), "{name}");
+                    assert_eq!(fixture::next_ifd(&copy, 8), Some(0), "{name}");
+                    assert_eq!(fixture::read_orientation(&copy), Some(1), "{name}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2998,12 +3571,6 @@ mod tests {
         lying_count.extend_from_slice(&8u32.to_le_bytes());
         lying_count.extend_from_slice(&5u16.to_le_bytes());
         cases.push(("entry count past the end", lying_count));
-        // An orientation tag of the wrong type (LONG, not
-        // SHORT) is not a patchable orientation.
-        let mut wrong_type = tiff_with_orientation(6, true);
-        wrong_type[8 + 2 + 2] = 4;
-        wrong_type[8 + 2 + 3] = 0;
-        cases.push(("orientation with the wrong type", wrong_type));
         // The entry header is complete but the stream ends
         // inside the value field the patch would rewrite.
         let mut truncated_value = tiff_with_orientation(6, true);
