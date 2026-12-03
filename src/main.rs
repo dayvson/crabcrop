@@ -1150,8 +1150,13 @@ fn shutdown_signal() -> impl std::future::Future<Output = ()> {
 /// `objectBoundingBox` units against the element, and draws
 /// a `textPath` whose `path` attribute holds its path, so
 /// renders of an SVG that uses any of these change, #852;
-/// and a JPEG whose only EXIF segment comes after its first
-/// scan, which now renders as stored, #788).
+/// a JPEG whose only EXIF segment comes after its first
+/// scan, which now renders as stored, #788; and a JPEG whose
+/// ICC profile, or under `preserve` whose metadata, sits
+/// behind fill bytes, stray bytes or a stuffed zero between
+/// its segments, which now has them read, and a JPEG with
+/// several EXIF segments under `preserve`, which now has its
+/// first one copied, #855).
 const RENDERING_VERSION: u32 = 10;
 
 /// Fingerprint the configuration that shapes rendered
