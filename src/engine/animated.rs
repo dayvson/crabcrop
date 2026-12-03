@@ -19,7 +19,7 @@ use super::limits::{
     MAX_ANIMATED_FRAMES, MAX_ANIMATED_PIXELS, MAX_DECODE_ALLOC, MAX_DECODE_DIMENSION, OutputBudget,
     check_operation_count, dpr_factor,
 };
-use super::{EngineError, ProcessContext, Window, gif_frame_quantized, state, webp_anim};
+use super::{EngineError, ProcessContext, Window, gif_anim, gif_frame_quantized, state, webp_anim};
 use crate::filters::EncodeOptions;
 use crate::url::{Align, Filter, FormatOptions, ImageFormat, Operation, PlainFilter};
 
@@ -460,19 +460,17 @@ impl IntoIterator for Frames {
 /// [`check_gif_frame_budget`]), the decoder gets explicit
 /// dimension/allocation limits (its defaults are none), and
 /// collection enforces the shared frame and pixel budgets and
-/// the request's deadline (see [`collect_frames`]).
+/// the request's deadline (see [`collect_frames`]). The frames
+/// are composited by rows ([`gif_anim`], issue #789), the image
+/// crate's frame iterator ported, so they are the iterator's.
 pub(in crate::engine) fn decode_gif_frames(
     bytes: &[u8],
     deadline: Option<std::time::Instant>,
 ) -> Result<Frames, EngineError> {
-    use image::{AnimationDecoder, ImageDecoder};
     check_gif_frame_budget(bytes)?;
-    let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
+    let frames = gif_anim::GifFrames::new(Cursor::new(bytes), decode_limits())
         .map_err(|e| EngineError::Decode(e.to_string()))?;
-    decoder
-        .set_limits(decode_limits())
-        .map_err(|e| EngineError::Decode(e.to_string()))?;
-    collect_frames(decoder.into_frames(), "GIF", deadline)
+    collect_frames(frames, "GIF", deadline)
 }
 
 /// Charge a GIF's frames to the animation budgets from their
