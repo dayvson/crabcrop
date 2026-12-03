@@ -1189,19 +1189,19 @@ pub(crate) fn probe_source(bytes: &[u8]) -> SourceProbe {
 /// yields `None`; re-encoding drops EXIF from outputs, so this read
 /// is the only place orientation exists.
 ///
-/// A JPEG's EXIF segment is found by [`jpeg_exif`], which stops at
-/// the first scan (issue #788); kamadak-exif reads the segment it
-/// finds, and every other container, as it always did.
+/// The EXIF stream is found where kamadak-exif's container reader
+/// finds it ([`exif_stream::exif_stream`]); a JPEG's by
+/// [`jpeg_exif`], which stops at the first scan (issue #788). The
+/// orientation is read from it as kamadak-exif reads it, by
+/// [`crate::color::tiff_orientation`], which allocates nothing and
+/// walks at most 64 IFDs holding 65,535 entries between them
+/// (issue #865); kamadak-exif kept every entry of every IFD it
+/// walked, and IFDs at distinct offsets may overlap. The reduced
+/// scale decode's first look at a JPEG reads the same way. A
+/// stream past those bounds, which no camera writes, has no
+/// orientation read.
 pub(crate) fn exif_orientation(bytes: &[u8]) -> Option<u32> {
-    let reader = exif::Reader::new();
-    let exif = if bytes.starts_with(&[0xFF, 0xD8]) {
-        reader.read_raw(jpeg_exif(bytes)?.to_vec()).ok()?
-    } else {
-        let mut cursor = std::io::Cursor::new(bytes);
-        reader.read_from_container(&mut cursor).ok()?
-    };
-    let field = exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?;
-    field.value.get_uint(0)
+    crate::color::tiff_orientation(&exif_stream::exif_stream(bytes)?)
 }
 
 /// The TIFF data of a JPEG's EXIF segment: the first APP1
@@ -1452,6 +1452,8 @@ fn is_video_container(bytes: &[u8]) -> bool {
     }
     bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && !is_heic(bytes)
 }
+
+mod exif_stream;
 
 #[cfg(test)]
 mod tests;

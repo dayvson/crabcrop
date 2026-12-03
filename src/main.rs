@@ -1168,10 +1168,12 @@ fn shutdown_signal() -> impl std::future::Future<Output = ()> {
 /// under `preserve` now says 1, and a JPEG whose EXIF stores
 /// it other than as one `SHORT`, or that kamadak-exif does
 /// not read whole, whose reduced-scale decode now goes by the
-/// orientation the decode turns by, #859; and a blurred `pad`
+/// orientation the decode turns by, #859; a blurred `pad`
 /// of a gray, 16-bit or float image whose resample frame
 /// passes the output byte limit, which rendered and is now
-/// refused, #834).
+/// refused, #834; and a source whose EXIF names more than 64
+/// directories, or more than 65,535 entries between them,
+/// which now renders as stored, #865).
 const RENDERING_VERSION: u32 = 10;
 
 /// Fingerprint the configuration that shapes rendered

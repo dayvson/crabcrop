@@ -470,9 +470,10 @@ impl TiffOrder {
 const ORIENTATION: u16 = 0x0112;
 
 /// The EXIF orientation of a TIFF stream as kamadak-exif reads
-/// it for the decode's turn (`engine::decode::exif_orientation`),
-/// read without allocating, for the reduced-scale decode's first
-/// look at a JPEG (issue #859). kamadak-exif reads nothing from a
+/// it, read without allocating: the decode turns by it
+/// (`engine::decode::exif_orientation`, issue #865), and the
+/// reduced-scale decode's first look at a JPEG reads it (issue
+/// #859). kamadak-exif reads nothing from a
 /// stream with a fault in any IFD it walks ([`exif_reads`]), keeps
 /// the last of a tag that IFD0 holds twice, and reads a BYTE,
 /// SHORT or LONG alike: so this is IFD0's last Orientation entry,
@@ -507,6 +508,14 @@ const EXIF_CHAIN_IFDS: usize = 8;
 /// Interoperability IFDs they point to. A camera writes five.
 const EXIF_WALK_IFDS: usize = 64;
 
+/// The most entries the IFDs [`exif_reads`] walks may hold
+/// together: as many as one IFD can (issue #865). IFDs at
+/// distinct offsets may overlap, so without this bound a
+/// stream of a few kilobytes names millions, each of which the
+/// walk would check, as kamadak-exif kept each in memory. A
+/// camera writes a few hundred.
+const EXIF_WALK_ENTRIES: usize = u16::MAX as usize;
+
 /// The IFDs kamadak-exif follows a pointer from: IFD0 and those
 /// chained after it to an Exif IFD (0x8769) or a GPS IFD
 /// (0x8825), an Exif IFD to an Interoperability IFD (0xA005).
@@ -528,13 +537,16 @@ enum IfdKind {
 /// IFD a pointer names links to another; where an IFD is
 /// walked a second time; and where the chain is longer. This
 /// walks the same way. A stream of more IFDs than
-/// [`EXIF_WALK_IFDS`] is taken as not read.
+/// [`EXIF_WALK_IFDS`], or whose IFDs hold more entries together
+/// than [`EXIF_WALK_ENTRIES`], is taken as not read, so the walk
+/// itself does a bounded amount of work.
 fn exif_reads(order: TiffOrder, tiff: &[u8]) -> bool {
     let mut walk = ExifWalk {
         order,
         tiff,
         walked: [0; EXIF_WALK_IFDS],
         count: 0,
+        entries: 0,
     };
     let Some(mut next) = order.u32(tiff, 4) else {
         return false;
@@ -557,6 +569,8 @@ struct ExifWalk<'a> {
     tiff: &'a [u8],
     walked: [usize; EXIF_WALK_IFDS],
     count: usize,
+    /// The entries the IFDs walked so far hold together.
+    entries: usize,
 }
 
 impl ExifWalk<'_> {
@@ -567,6 +581,10 @@ impl ExifWalk<'_> {
         let (order, tiff) = (self.order, self.tiff);
         let count = order.u16(tiff, at)?;
         if self.count == EXIF_WALK_IFDS || self.walked[..self.count].contains(&at) {
+            return None;
+        }
+        self.entries += usize::from(count);
+        if self.entries > EXIF_WALK_ENTRIES {
             return None;
         }
         self.walked[self.count] = at;
@@ -1983,9 +2001,9 @@ pub(crate) mod fixture {
         Some(bytes)
     }
 
-    /// The orientation the decode's EXIF reader, kamadak-exif,
-    /// reads from a TIFF stream, as
-    /// `engine::decode::exif_orientation` reads a JPEG's.
+    /// The orientation kamadak-exif reads from a TIFF stream,
+    /// as the decode read it until issue #865: what
+    /// [`super::tiff_orientation`] reads, within its bounds.
     pub fn read_orientation(tiff: &[u8]) -> Option<u32> {
         let exif = exif::Reader::new().read_raw(tiff.to_vec()).ok()?;
         let field = exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?;

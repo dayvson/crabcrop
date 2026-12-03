@@ -8,6 +8,8 @@
 
 use super::*;
 
+mod containers;
+
 /// A xorshift generator, the same on every run.
 struct Rng(u64);
 
