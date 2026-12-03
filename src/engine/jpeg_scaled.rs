@@ -447,7 +447,9 @@ struct Glance {
     /// needs no such care: libjpeg fills nothing in for it,
     /// and refuses a scan that names a missing table.
     names_its_tables: bool,
-    /// The orientation tag of the first EXIF segment.
+    /// The orientation of the first EXIF segment, as the
+    /// decode stage's EXIF reader reads it (see
+    /// [`crate::color::tiff_orientation`]).
     orientation: Option<u32>,
 }
 
@@ -515,7 +517,7 @@ fn glance(bytes: &[u8]) -> Option<Glance> {
             0xE1 if !exif_seen => {
                 if let Some(tiff) = segment.strip_prefix(b"Exif\0\0") {
                     exif_seen = true;
-                    orientation = tiff_orientation(tiff);
+                    orientation = crate::color::tiff_orientation(tiff);
                 }
             }
             // The first scan: its components, each with the DC
@@ -542,43 +544,6 @@ fn glance(bytes: &[u8]) -> Option<Glance> {
         }
         at += 2 + length;
     }
-}
-
-/// The orientation tag (0x0112, one SHORT) in the first image
-/// file directory of an EXIF segment's TIFF data, in either
-/// byte order.
-fn tiff_orientation(tiff: &[u8]) -> Option<u32> {
-    let big = match tiff.get(..4)? {
-        b"MM\0*" => true,
-        b"II*\0" => false,
-        _ => return None,
-    };
-    let bytes_at = |at: usize, n: usize| tiff.get(at..at.checked_add(n)?);
-    let u16_at = |at: usize| {
-        let b: [u8; 2] = bytes_at(at, 2)?.try_into().ok()?;
-        Some(if big {
-            u16::from_be_bytes(b)
-        } else {
-            u16::from_le_bytes(b)
-        })
-    };
-    let u32_at = |at: usize| {
-        let b: [u8; 4] = bytes_at(at, 4)?.try_into().ok()?;
-        Some(if big {
-            u32::from_be_bytes(b)
-        } else {
-            u32::from_le_bytes(b)
-        })
-    };
-    let directory = usize::try_from(u32_at(4)?).ok()?;
-    (0..usize::from(u16_at(directory)?)).find_map(|entry| {
-        let at = directory.checked_add(2 + 12 * entry)?;
-        if u16_at(at)? == 0x0112 && u16_at(at + 2)? == 3 {
-            u16_at(at + 8).map(u32::from)
-        } else {
-            None
-        }
-    })
 }
 
 /// The declared size of a JPEG the scaled decode takes, or
