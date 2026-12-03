@@ -273,10 +273,26 @@ fn decode_stage(
     ops: &[Operation],
     ctx: &ProcessContext<'_>,
 ) -> Result<(DynamicImage, Option<Reduced>), EngineError> {
+    decoded(bytes, ops, ctx).map(|(img, reduced, _)| (img, reduced))
+}
+
+/// What [`decoded`] hands back: the frame, the full size a
+/// reduced frame stands for, and the conversion to sRGB the
+/// decode stage leaves to the chain (issue #813), as the
+/// operation it follows and the source's profile.
+type Decode = (DynamicImage, Option<Reduced>, Option<(usize, Vec<u8>)>);
+
+/// [`decode_stage`], with the conversion to sRGB it leaves to
+/// the chain.
+fn decoded(
+    bytes: &[u8],
+    ops: &[Operation],
+    ctx: &ProcessContext<'_>,
+) -> Result<Decode, EngineError> {
     let directives = RequestDirectives::analyze(ops);
     let source = Engine::sniff_source(bytes)?;
     match Engine::decode_source(&source, ops, ctx, &directives, false)? {
-        Decoded::Still(img, _, reduced) => Ok((img, reduced)),
+        Decoded::Still(img, meta, reduced, after) => Ok((img, reduced, after.zip(meta.icc))),
         Decoded::Rendered(_) => panic!("a still source rendered as an animation"),
     }
 }
@@ -285,9 +301,12 @@ fn decode_stage(
 /// get, and the source size the render reports.
 fn chain(bytes: &[u8], ops: &[Operation]) -> Result<(DynamicImage, (u32, u32)), EngineError> {
     let ctx = ProcessContext::default();
-    let (img, reduced) = decode_stage(bytes, ops, &ctx)?;
+    let (img, reduced, srgb_after) = decoded(bytes, ops, &ctx)?;
+    let srgb_after = srgb_after
+        .as_ref()
+        .map(|(after, icc)| (*after, icc.as_slice()));
     let directives = RequestDirectives::analyze(ops);
-    let (outcome, source) = Engine::still_chain(img, reduced, ops, &ctx, &directives)?;
+    let (outcome, source) = Engine::still_chain(img, reduced, srgb_after, ops, &ctx, &directives)?;
     Ok((outcome.img, source))
 }
 
@@ -321,7 +340,7 @@ impl Source {
         [
             sizes(chain(&self.bytes, ops)),
             sizes(
-                Engine::still_chain(self.full.clone(), None, ops, &ctx, &directives)
+                Engine::still_chain(self.full.clone(), None, None, ops, &ctx, &directives)
                     .map(|(outcome, source)| (outcome.img, source)),
             ),
         ]
@@ -1855,7 +1874,7 @@ fn a_passed_deadline_stops_the_request_before_a_second_decode() {
     let sniffed = Engine::sniff_source(&source).unwrap();
     assert!(matches!(
         Engine::decode_source(&sniffed, &ops, &ctx, &directives, false),
-        Ok(Decoded::Still(_, _, Some(reduced))) if reduced.full == (240, 160)
+        Ok(Decoded::Still(_, _, Some(reduced), _)) if reduced.full == (240, 160)
     ));
 }
 
