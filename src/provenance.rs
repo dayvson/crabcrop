@@ -33,7 +33,7 @@
 //! module: the crate is pre-1.0 with breaking release
 //! trains roughly every two months, so containing the
 //! surface here keeps each migration a one-file job. The
-//! pin is c2pa 0.92.3: 0.91.0 is the first release that
+//! pin is c2pa 0.92.4: 0.91.0 is the first release that
 //! enforces the spec's exclusion rule (the October 2026
 //! forgery class), and the code builds on the explicit
 //! Context API, the only one 0.92 keeps (the convenience
