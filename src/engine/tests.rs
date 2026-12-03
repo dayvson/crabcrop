@@ -2017,17 +2017,19 @@ fn orientation_frame(layout: usize, w: u32, h: u32) -> DynamicImage {
 }
 
 /// Every EXIF orientation value turns a frame exactly as the
-/// image crate's own operations do (issue #648), whichever
-/// path takes it: the fast permutations for an 8-bit frame of
-/// four million bytes or more, the crate's loops for a smaller
-/// one and for 16-bit frames. Every layout is checked at small
-/// sizes for every value, the two that are no orientation
-/// among them. At the size the fast permutations start at,
-/// 1601 px wide (no multiple of the rotation's block), an RGB
-/// frame is checked for all eight values, and for the two the
-/// block rotation serves, 5 and 6: an RGB frame just under
-/// that size, an RGBA frame and a 16-bit frame past it. (The
-/// rotation itself is held to the crate for every layout in
+/// image crate's own operations do (issues #648, #809), in every
+/// layout, whichever path takes it. An 8-bit frame is mirrored
+/// where it is, turned a quarter (with or without a mirror, 5
+/// and 7 in one pass) a block of rows at a time, and turned
+/// half round where it is under four million bytes and in
+/// bands over threads past that, as its horizontal mirror and
+/// three-quarter turn are; 16-bit frames take the crate's
+/// loops. Every layout is checked for every value, the two
+/// that are no orientation among them, at small sizes, sizes
+/// either side of the quarter turns' block of rows, and 1601
+/// px wide (no multiple of that block) just past four million
+/// bytes, and an RGB frame just under it. (The turns
+/// themselves are held to the crate for every layout in
 /// `filters::w3proofs`.)
 #[test]
 fn orientations_match_the_image_crate() {
@@ -2044,8 +2046,8 @@ fn orientations_match_the_image_crate() {
         }
     }
     let mut checked = 0;
-    let mut check = |img: &DynamicImage, orientations: std::ops::RangeInclusive<u32>| {
-        for orientation in orientations {
+    let mut check = |img: &DynamicImage| {
+        for orientation in 0..=9 {
             let want = by_the_crate(img, orientation);
             let got = apply_orientation(img.clone(), orientation);
             let what = format!(
@@ -2063,72 +2065,161 @@ fn orientations_match_the_image_crate() {
             checked += 1;
         }
     };
-    for layout in 0..ORIENTATION_LAYOUTS {
-        for (w, h) in [(1, 1), (1, 9), (9, 1), (67, 45)] {
-            check(&orientation_frame(layout, w, h), 0..=9);
-        }
-    }
     // The rows of a 1601 px wide frame that is the last one
     // under four million bytes.
     let rows = |layout| {
         let bytes = orientation_frame(layout, 1, 1).color().bytes_per_pixel();
         4_000_000 / (1601 * u32::from(bytes))
     };
-    const RGB: usize = 2;
-    check(&orientation_frame(RGB, 1601, rows(RGB) + 1), 1..=8);
-    check(&orientation_frame(RGB, 1601, rows(RGB)), 5..=6);
-    for layout in [3, 5] {
-        check(&orientation_frame(layout, 1601, rows(layout) + 1), 5..=6);
-    }
-    assert_eq!(checked, ORIENTATION_LAYOUTS * 4 * 10 + 8 + 3 * 2);
-}
-
-/// Orientations 5 and 7 turn the frame and then mirror the
-/// turned frame where it is, so the step holds two frames, as
-/// a plain turn does, where mirroring into a frame of its own
-/// held three. Every value writes the bytes it wrote when each
-/// step made a new frame, for every layout: at small sizes, and
-/// just past where the fast permutations start, which is past
-/// where they spread a frame over threads.
-#[test]
-fn every_orientation_writes_what_it_wrote_into_new_frames() {
-    fn into_new_frames(img: &DynamicImage, orientation: u32) -> DynamicImage {
-        use crate::filters::{
-            fliph_fast, flipv_fast, rotate90_fast, rotate180_fast, rotate270_fast,
-        };
-        match orientation {
-            2 => fliph_fast(img),
-            3 => rotate180_fast(img),
-            4 => flipv_fast(img),
-            5 => fliph_fast(&rotate90_fast(img)),
-            6 => rotate90_fast(img),
-            7 => fliph_fast(&rotate270_fast(img)),
-            8 => rotate270_fast(img),
-            _ => img.clone(),
+    for layout in 0..ORIENTATION_LAYOUTS {
+        for (w, h) in [
+            (1, 1),
+            (1, 9),
+            (9, 1),
+            (67, 45),
+            (15, 17),
+            (33, 31),
+            (1601, rows(layout) + 1),
+        ] {
+            check(&orientation_frame(layout, w, h));
         }
     }
-    let mut checked = 0;
-    for layout in 0..ORIENTATION_LAYOUTS {
-        let bytes = u32::from(orientation_frame(layout, 1, 1).color().bytes_per_pixel());
-        // Four million bytes and one row more, 1601 px wide.
-        let rows = 4_000_000 / (1601 * bytes) + 1;
-        for (w, h) in [(1, 1), (1, 9), (9, 1), (67, 45), (1601, rows)] {
-            let img = orientation_frame(layout, w, h);
-            for orientation in 0..=9 {
-                let want = into_new_frames(&img, orientation);
-                let got = apply_orientation(img.clone(), orientation);
-                let what = format!("orientation {orientation} of {:?} at {w}x{h}", img.color());
-                assert_eq!(
-                    (got.color(), got.width(), got.height()),
-                    (want.color(), want.width(), want.height()),
-                    "{what}"
-                );
-                assert!(got.as_bytes() == want.as_bytes(), "{what}");
-                checked += 1;
+    const RGB: usize = 2;
+    check(&orientation_frame(RGB, 1601, rows(RGB)));
+    assert_eq!(checked, (ORIENTATION_LAYOUTS * 7 + 1) * 10);
+}
+
+/// Every EXIF orientation value turns a frame as the EXIF
+/// standard defines it, checked pixel by pixel against that
+/// definition rather than the image crate (issue #809): output
+/// pixel (x, y) is the stored pixel the value names, for every
+/// one of the ten layouts a decode can hand on. The sizes run
+/// from one pixel through one-pixel lines and odd sides to
+/// either side of the quarter turns' block of rows and of the
+/// 64-pixel tiles of the banded turns, and the 8-bit layouts
+/// are also checked at odd sizes past three million bytes,
+/// where the in-place mirror runs in bands, and past four
+/// million, where the half turn, the mirror and the
+/// three-quarter turns copy in bands over threads.
+#[test]
+fn orientations_match_their_definition_pixel_by_pixel() {
+    /// A frame of noise in layout `layout` of the ten.
+    fn frame(layout: usize, w: u32, h: u32) -> DynamicImage {
+        let mut state = 0x2545_f491_4f6c_dd1d ^ (u64::from(w) << 32 | u64::from(h));
+        let mut words = |channels: u32| -> Vec<u16> {
+            (0..w * h * channels)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state as u16
+                })
+                .collect()
+        };
+        let narrow = |words: Vec<u16>| -> Vec<u8> { words.into_iter().map(|v| v as u8).collect() };
+        match layout {
+            0 => DynamicImage::ImageLuma8(
+                image::ImageBuffer::from_raw(w, h, narrow(words(1))).unwrap(),
+            ),
+            1 => DynamicImage::ImageLumaA8(
+                image::ImageBuffer::from_raw(w, h, narrow(words(2))).unwrap(),
+            ),
+            2 => DynamicImage::ImageRgb8(
+                image::ImageBuffer::from_raw(w, h, narrow(words(3))).unwrap(),
+            ),
+            3 => DynamicImage::ImageRgba8(
+                image::ImageBuffer::from_raw(w, h, narrow(words(4))).unwrap(),
+            ),
+            4 => DynamicImage::ImageLuma16(image::ImageBuffer::from_raw(w, h, words(1)).unwrap()),
+            5 => DynamicImage::ImageLumaA16(image::ImageBuffer::from_raw(w, h, words(2)).unwrap()),
+            6 => DynamicImage::ImageRgb16(image::ImageBuffer::from_raw(w, h, words(3)).unwrap()),
+            7 => DynamicImage::ImageRgba16(image::ImageBuffer::from_raw(w, h, words(4)).unwrap()),
+            8 => {
+                let samples = words(3).into_iter().map(|v| f32::from(v) / 4096.0 - 2.0);
+                DynamicImage::ImageRgb32F(
+                    image::ImageBuffer::from_raw(w, h, samples.collect()).unwrap(),
+                )
+            }
+            _ => {
+                let samples = words(4).into_iter().map(|v| f32::from(v) / 4096.0 - 2.0);
+                DynamicImage::ImageRgba32F(
+                    image::ImageBuffer::from_raw(w, h, samples.collect()).unwrap(),
+                )
             }
         }
     }
-    assert_eq!(checked, ORIENTATION_LAYOUTS * 5 * 10);
+    /// The stored pixel that output pixel (x, y) shows when
+    /// `orientation` turns a `w` x `h` frame upright.
+    fn source(orientation: u32, (w, h): (usize, usize), (x, y): (usize, usize)) -> (usize, usize) {
+        match orientation {
+            2 => (w - 1 - x, y),
+            3 => (w - 1 - x, h - 1 - y),
+            4 => (x, h - 1 - y),
+            5 => (y, x),
+            6 => (y, h - 1 - x),
+            7 => (w - 1 - y, h - 1 - x),
+            8 => (w - 1 - y, x),
+            _ => (x, y),
+        }
+    }
+    let mut checked = 0;
+    let mut check = |img: &DynamicImage| {
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let px = usize::from(img.color().bytes_per_pixel());
+        let stored = img.as_bytes();
+        for orientation in 0..=9 {
+            let (ow, oh) = if (5..=8).contains(&orientation) {
+                (h, w)
+            } else {
+                (w, h)
+            };
+            let mut want = vec![0u8; stored.len()];
+            for (at, out) in want.chunks_exact_mut(px).enumerate() {
+                let (sx, sy) = source(orientation, (w, h), (at % ow, at / ow));
+                out.copy_from_slice(&stored[(sy * w + sx) * px..][..px]);
+            }
+            let got = apply_orientation(img.clone(), orientation);
+            let what = format!("orientation {orientation} of {:?} at {w}x{h}", img.color());
+            assert_eq!(
+                (got.color(), got.width() as usize, got.height() as usize),
+                (img.color(), ow, oh),
+                "{what}"
+            );
+            assert!(got.as_bytes() == want, "{what}");
+            checked += 1;
+        }
+    };
+    let block = 16;
+    let mut small = vec![
+        (1, 1),
+        (1, 2),
+        (2, 1),
+        (1, 37),
+        (37, 1),
+        (2, 3),
+        (3, 2),
+        (7, 5),
+    ];
+    for side in [block - 1, block, block + 1, 2 * block + 1, 63, 64, 65] {
+        small.extend([(side, 7), (7, side), (side, side + 2)]);
+    }
+    for layout in 0..10 {
+        for &(w, h) in &small {
+            check(&frame(layout, w, h));
+        }
+    }
+    // Past three million bytes, under four; past four million,
+    // at odd sides, in each 8-bit layout.
+    for (layout, w, h) in [
+        (2, 1001, 1001),
+        (0, 2003, 1999),
+        (1, 1415, 1415),
+        (2, 1157, 1153),
+        (3, 1003, 999),
+    ] {
+        check(&frame(layout, w, h));
+    }
+    assert_eq!(checked, (10 * small.len() + 5) * 10);
 }
 
 #[test]

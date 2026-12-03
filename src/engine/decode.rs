@@ -1135,40 +1135,100 @@ pub(crate) fn probe_source(bytes: &[u8]) -> SourceProbe {
 /// container carries a readable one. Missing or malformed metadata
 /// yields `None`; re-encoding drops EXIF from outputs, so this read
 /// is the only place orientation exists.
+///
+/// A JPEG's EXIF segment is found by [`jpeg_exif`], which stops at
+/// the first scan (issue #788); kamadak-exif reads the segment it
+/// finds, and every other container, as it always did.
 pub(crate) fn exif_orientation(bytes: &[u8]) -> Option<u32> {
-    let mut cursor = std::io::Cursor::new(bytes);
-    let exif = exif::Reader::new().read_from_container(&mut cursor).ok()?;
+    let reader = exif::Reader::new();
+    let exif = if bytes.starts_with(&[0xFF, 0xD8]) {
+        reader.read_raw(jpeg_exif(bytes)?.to_vec()).ok()?
+    } else {
+        let mut cursor = std::io::Cursor::new(bytes);
+        reader.read_from_container(&mut cursor).ok()?
+    };
     let field = exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?;
     field.value.get_uint(0)
 }
 
-/// Apply the transform an EXIF orientation value prescribes.
-/// Values outside 1-8 leave the image untouched.
-pub(crate) fn apply_orientation(img: DynamicImage, orientation: u32) -> DynamicImage {
-    match orientation {
-        2 => crate::filters::fliph_fast(&img),
-        3 => crate::filters::rotate180_fast(&img),
-        4 => crate::filters::flipv_fast(&img),
-        // Transpose and anti-transpose: a rotation plus a mirror.
-        5 => turned_and_mirrored(img, crate::filters::rotate90_fast),
-        6 => crate::filters::rotate90_fast(&img),
-        7 => turned_and_mirrored(img, crate::filters::rotate270_fast),
-        8 => crate::filters::rotate270_fast(&img),
-        _ => img,
+/// The TIFF data of a JPEG's EXIF segment: the first APP1
+/// segment that opens with the EXIF identifier, ahead of the
+/// first scan. `bytes` start with the start-of-image marker.
+///
+/// The walk is kamadak-exif's own JPEG walk, which found the
+/// segment here before, with one difference: kamadak's walks on
+/// through the scan data to the end of the image, byte by byte,
+/// where this one stops at the first scan header. On a JPEG
+/// without EXIF, most of the web's, that walk read the whole file
+/// and allocated as it went (0.46 ms on a 1.15 MB file). The EXIF
+/// standard places the segment right after the start of the
+/// image, encoders write their markers ahead of the first scan,
+/// and the metadata the render keeps is read only up to there too
+/// ([`crate::color::extract_source_meta`]). Ahead of the first
+/// scan the two walks find the same segment, or none: both pass
+/// over bytes out of step between segments to the next 0xFF, skip
+/// fill bytes and the markers that stand alone, give up at the
+/// start or the end of an image and at a segment that runs past
+/// the end of the file, and take the first EXIF APP1, whatever
+/// the APP1 segments ahead of it hold (XMP, say). The walk
+/// allocates nothing.
+fn jpeg_exif(bytes: &[u8]) -> Option<&[u8]> {
+    // Past the start-of-image marker.
+    let mut at = 2;
+    loop {
+        // Past the next 0xFF, then any fill bytes, to a code.
+        at += bytes.get(at..)?.iter().position(|&b| b == 0xFF)? + 1;
+        let code = loop {
+            let code = *bytes.get(at)?;
+            at += 1;
+            if code != 0xFF {
+                break code;
+            }
+        };
+        match code {
+            // A stuffed zero, TEM and the restart markers stand
+            // alone; a second start of image and the end of the
+            // image end the walk.
+            0x00 | 0x01 | 0xD0..=0xD7 => continue,
+            0xD8 | 0xD9 => return None,
+            _ => {}
+        }
+        // A segment: its length, which counts the two bytes
+        // that state it, then the rest.
+        let length = u16::from_be_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]);
+        let rest = usize::from(length.checked_sub(2)?);
+        let segment = bytes.get(at + 2..at + 2 + rest)?;
+        at += 2 + rest;
+        match code {
+            0xE1 if segment.starts_with(b"Exif\0\0") => return Some(&segment[6..]),
+            // The first scan: no EXIF segment came ahead of it.
+            0xDA => return None,
+            _ => {}
+        }
     }
 }
 
-/// `img` turned by `turn`, then mirrored left to right. The
-/// turn needs a frame of its own; the decoded frame is dropped
-/// once it is turned, and the turned one is mirrored where it
-/// is, so the step holds two frames at most, as a plain turn
-/// does, where turning and then mirroring into a third frame
-/// held three.
-fn turned_and_mirrored(img: DynamicImage, turn: fn(&DynamicImage) -> DynamicImage) -> DynamicImage {
-    let mut turned = turn(&img);
-    drop(img);
-    crate::filters::fliph_in_place(&mut turned);
-    turned
+/// Apply the transform an EXIF orientation value prescribes.
+/// Values outside 1-8 leave the image untouched. The mirrors
+/// are made where the frame is, the turns into a frame of their
+/// own, and 5 and 7 in one pass (issue #809), so the step holds
+/// two frames at most.
+pub(crate) fn apply_orientation(img: DynamicImage, orientation: u32) -> DynamicImage {
+    use crate::filters::{
+        fliph_fast, flipv_fast, rotate90_fast, rotate180_fast, rotate270_fast, transpose_fast,
+        transverse_fast,
+    };
+    match orientation {
+        2 => fliph_fast(img),
+        3 => rotate180_fast(img),
+        4 => flipv_fast(img),
+        // Transpose and anti-transpose: a rotation plus a mirror.
+        5 => transpose_fast(img),
+        6 => rotate90_fast(img),
+        7 => transverse_fast(img),
+        8 => rotate270_fast(img),
+        _ => img,
+    }
 }
 
 /// The largest raster the SVG path will produce per axis:

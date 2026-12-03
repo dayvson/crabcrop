@@ -873,6 +873,15 @@ pub struct DiskStore {
     /// refuses deletes refuses one per eviction. The boot scan
     /// logs its own in `boot`.
     unlink_log: StallLog,
+    /// How [`DiskStore::get_cached`] reads, and whether it
+    /// still tries (issue #797).
+    #[cfg(target_os = "linux")]
+    cached_reads: CachedReads,
+    /// Test-only: the page cache holds none of the entries, so
+    /// [`DiskStore::get_cached`] reads none (see
+    /// [`DiskStore::set_uncached`]).
+    #[cfg(test)]
+    uncached: AtomicBool,
     /// Test-only: run at every entry read (after the bytes are
     /// in, as a read stuck in the kernel has its file open),
     /// write and delete, the boot scan's and the directory
@@ -1123,6 +1132,239 @@ fn read_open_capped(mut file: std::fs::File, len: u64, cap: usize) -> Option<Vec
     Some(data)
 }
 
+/// The largest entry [`DiskStore::get_cached`] reads (issue
+/// #797). Its MAC is checked on a runtime worker, which takes
+/// about 50 µs at this size; a larger entry takes the slot.
+#[cfg(target_os = "linux")]
+const CACHED_READ_MAX: usize = 64 * 1024;
+
+/// What [`DiskStore::get_cached`] found (issue #797).
+#[derive(Debug)]
+pub enum CachedRead {
+    /// The copy and its record id, read from the page cache.
+    Hit(CachedImage, u64),
+    /// No record, or one removed or replaced while the read
+    /// ran: a miss, as [`DiskStore::get_with_id`] answers it.
+    Miss,
+    /// The read could not be made without a wait, or what it
+    /// read does not verify: the caller reads the entry through
+    /// a slot, as every read went before.
+    Wait,
+}
+
+/// Whether [`DiskStore::get_cached`] reads (issue #797), and
+/// how many of its reads may run at once.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct CachedReads {
+    /// The directory check found the volume local (see
+    /// [`CachedReads::check`]), and no answer since has said
+    /// that no read there can skip the wait (see
+    /// [`CachedReads::learn`]). Until then, and after, every
+    /// hit takes a slot.
+    on: AtomicBool,
+    /// An open with `O_NOATIME` was refused because the entry
+    /// files belong to another user, and one without it was
+    /// not: the opens go without it from then on.
+    updates_atime: AtomicBool,
+    /// Reads running now, each holding a permit: at most
+    /// `permits`. A read whose device has stopped taking
+    /// requests can stay in the kernel, holding its runtime
+    /// worker and its permit, so the reads stuck that way can
+    /// hold at most `permits` workers. When none is free, the
+    /// hit takes a slot, as a miss does.
+    running: AtomicUsize,
+    /// Half the runtime's workers, rounded up: one worker stays
+    /// free whenever the runtime has more than one.
+    permits: usize,
+    /// Test-only: opens made, whether they opened or not.
+    #[cfg(test)]
+    opens: AtomicUsize,
+    /// Test-only: an open with `O_NOATIME` is refused with
+    /// `EPERM`, as for a file another user owns.
+    #[cfg(test)]
+    owned_by_another: AtomicBool,
+}
+
+/// A permit of [`CachedReads`], given back when dropped.
+#[cfg(target_os = "linux")]
+pub(crate) struct CachedReadPermit<'a>(&'a AtomicUsize);
+
+#[cfg(target_os = "linux")]
+impl Drop for CachedReadPermit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Default for CachedReads {
+    /// Off, with half the workers of the runtime this is made
+    /// on, rounded up, as permits; off a runtime, half the
+    /// threads the process may run on, the workers a runtime
+    /// would have by default.
+    fn default() -> Self {
+        let workers = tokio::runtime::Handle::try_current().map_or_else(
+            |_| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+            |runtime| runtime.metrics().num_workers(),
+        );
+        Self {
+            on: AtomicBool::new(false),
+            updates_atime: AtomicBool::new(false),
+            running: AtomicUsize::new(0),
+            permits: workers.div_ceil(2).max(1),
+            #[cfg(test)]
+            opens: AtomicUsize::new(0),
+            #[cfg(test)]
+            owned_by_another: AtomicBool::new(false),
+        }
+    }
+}
+
+/// The filesystems whose open and stat of a file the kernel
+/// has cached answer without waiting on anything but memory
+/// (issue #797): ext2, ext3 and ext4, XFS, Btrfs, tmpfs, and
+/// overlayfs, whose upper layer, where the store's files are,
+/// is one of these in practice. A network or FUSE mount can
+/// send even those to a server, which may hang (issue #572).
+#[cfg(target_os = "linux")]
+const LOCAL_VOLUMES: [u32; 5] = [0xEF53, 0x5846_5342, 0x9123_683E, 0x0102_1994, 0x794C_7630];
+
+#[cfg(target_os = "linux")]
+impl CachedReads {
+    /// Turn the reads on if `dir`'s volume is local. Called by
+    /// the directory check, on the thread that may wait on it.
+    fn check(&self, dir: &Path) {
+        // The magic is 32 bits however wide the field is.
+        let local = rustix::fs::statfs(dir)
+            .is_ok_and(|volume| LOCAL_VOLUMES.contains(&(volume.f_type as u32)));
+        self.on.store(local, Ordering::Relaxed);
+    }
+
+    /// A permit for one read, if one is free. Never waits.
+    fn permit(&self) -> Option<CachedReadPermit<'_>> {
+        let mut running = self.running.load(Ordering::Relaxed);
+        while running < self.permits {
+            match self.running.compare_exchange_weak(
+                running,
+                running + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(CachedReadPermit(&self.running)),
+                Err(now) => running = now,
+            }
+        }
+        None
+    }
+
+    /// Open the regular file at `path` with no I/O: `openat2`
+    /// with `RESOLVE_CACHED` opens it only when every component
+    /// of its path is in the kernel's lookup cache. The open
+    /// does not follow a symlink and does not wait for a FIFO's
+    /// writer, as [`open_regular`]'s does, and its reads do not
+    /// update the access time, which can wait on the
+    /// filesystem's journal. A file another user owns refuses
+    /// `O_NOATIME` with `EPERM`: the open is made again without
+    /// it, and if that opens, every open from then on goes
+    /// without it, said once on stderr. Those reads may update
+    /// the access time, as a slot's read does, and the read's
+    /// permit bounds that wait as any other.
+    fn open(&self, path: &Path) -> Option<std::fs::File> {
+        use rustix::fs::{Mode, OFlags, ResolveFlags};
+        let open = |flags: OFlags| {
+            #[cfg(test)]
+            {
+                self.opens.fetch_add(1, Ordering::Relaxed);
+                if flags.contains(OFlags::NOATIME) && self.owned_by_another.load(Ordering::Relaxed)
+                {
+                    return Err(rustix::io::Errno::PERM);
+                }
+            }
+            rustix::fs::openat2(
+                rustix::fs::CWD,
+                path,
+                flags,
+                Mode::empty(),
+                ResolveFlags::CACHED,
+            )
+        };
+        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let opened = if self.updates_atime.load(Ordering::Relaxed) {
+            open(flags)
+        } else {
+            match open(flags | OFlags::NOATIME) {
+                Err(rustix::io::Errno::PERM) => {
+                    let opened = open(flags);
+                    if opened.is_ok() && !self.updates_atime.swap(true, Ordering::Relaxed) {
+                        stderr_line!(
+                            "result storage: the entry files belong to another user, so reads \
+                             with no wait open them without O_NOATIME"
+                        );
+                    }
+                    opened
+                }
+                opened => opened,
+            }
+        };
+        opened
+            .map(std::fs::File::from)
+            .map_err(|e| self.learn(e))
+            .ok()
+    }
+
+    /// Stop trying after an answer that says no read can skip
+    /// the wait: no `openat2`, or no `RESOLVE_CACHED` (Linux
+    /// before 5.12), no `RWF_NOWAIT` on this filesystem, or a
+    /// sandbox that refuses a call (an `EPERM` that is not
+    /// `O_NOATIME`'s, see [`CachedReads::open`]).
+    fn learn(&self, e: rustix::io::Errno) {
+        use rustix::io::Errno;
+        if matches!(
+            e,
+            Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP | Errno::PERM | Errno::TOOBIG
+        ) {
+            self.on.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Read the regular file at `path` whole, if it is at most
+/// `cap` bytes and the kernel has all of it at hand (issue
+/// #797): the open (see [`CachedReads::open`]) opens it only
+/// when its path is in the kernel's lookup cache, and
+/// `preadv2` with `RWF_NOWAIT` returns only what the page
+/// cache holds. A hit does no I/O. A part not in the page
+/// cache makes the read start the kernel's read-ahead and
+/// return at once; starting it can sleep only when the device
+/// has stopped taking requests, and then the read holds its
+/// runtime worker until the device takes it. So each read
+/// holds one of `reads`' permits, which let at most half the
+/// runtime's workers, rounded up, be held that way. `None` for
+/// anything else: no permit free, a part not cached, a file
+/// that is not regular or is too large, or any error, which
+/// `reads` learns from.
+#[cfg(target_os = "linux")]
+fn read_cached(path: &Path, cap: usize, reads: &CachedReads) -> Option<Vec<u8>> {
+    let _permit = reads.permit()?;
+    let file = reads.open(path)?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > cap as u64 {
+        return None;
+    }
+    let mut data = vec![0; meta.len() as usize];
+    let read = rustix::io::preadv2(
+        &file,
+        &mut [std::io::IoSliceMut::new(&mut data)],
+        0,
+        rustix::io::ReadWriteFlags::NOWAIT,
+    )
+    .map_err(|e| reads.learn(e))
+    .ok()?;
+    // A short read: the page cache holds only part of it.
+    (read == data.len()).then_some(data)
+}
+
 /// Open `path` for reading if it is a regular file (issue
 /// #545). Only `put` writes entries, and it writes regular
 /// files, so anything else at an entry path was put there by
@@ -1320,6 +1562,10 @@ impl DiskStore {
             },
             unlinks_failed: AtomicU64::new(0),
             unlink_log: StallLog::new("entry file deletes failed"),
+            #[cfg(target_os = "linux")]
+            cached_reads: CachedReads::default(),
+            #[cfg(test)]
+            uncached: AtomicBool::new(false),
             #[cfg(test)]
             hold: Mutex::new(None),
             #[cfg(test)]
@@ -1372,6 +1618,8 @@ impl DiskStore {
         let read = std::fs::read_dir(&self.dir)
             .map_err(|e| format!("cannot read the result storage directory: {e}"))?;
         let block = volume_block(&self.dir);
+        #[cfg(target_os = "linux")]
+        self.cached_reads.check(&self.dir);
         {
             let mut inner = self.inner.lock().unwrap();
             inner.block = block;
@@ -2304,6 +2552,101 @@ impl DiskStore {
             touch(&mut inner, key);
         }
         Some(image)
+    }
+
+    /// [`DiskStore::get_with_id`] from the page cache, for a
+    /// request's own task (issue #797). On Linux, the copy is
+    /// read when the kernel has all of it at hand, its path in
+    /// the lookup cache and its bytes in the page cache, up to
+    /// 64 KiB, and one of the reads' permits is free (see
+    /// [`read_cached`]), and its MAC is checked as every read's
+    /// is. Anything else is [`CachedRead::Wait`], a corrupt copy
+    /// included: the caller reads it through a slot with
+    /// [`DiskStore::get_with_id`], which cleans up as before.
+    /// Elsewhere every read that finds a record waits. Recency
+    /// is left alone, as there.
+    pub fn get_cached(&self, key: &str) -> CachedRead {
+        // A test that holds the disk's operations, or empties
+        // the page cache, gets a read that waits.
+        #[cfg(test)]
+        let uncached = self.uncached.load(Ordering::Relaxed) || self.hold.lock().unwrap().is_some();
+        #[cfg(not(test))]
+        let uncached = false;
+        #[cfg(target_os = "linux")]
+        if !uncached && self.cached_reads.on.load(Ordering::Relaxed) {
+            return self.read_cached_copy(key);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = uncached;
+        if self.contains(key) {
+            CachedRead::Wait
+        } else {
+            CachedRead::Miss
+        }
+    }
+
+    /// [`DiskStore::get_cached`]'s read on Linux.
+    #[cfg(target_os = "linux")]
+    fn read_cached_copy(&self, key: &str) -> CachedRead {
+        if self.max_bytes == 0 {
+            return CachedRead::Miss;
+        }
+        let (stem, id) = {
+            let inner = self.inner.lock().unwrap();
+            match inner.entries.get(key) {
+                Some(record) => (record.stem.clone(), record.id),
+                None => return CachedRead::Miss,
+            }
+        };
+        let cap = CACHED_READ_MAX.min(self.max_bytes);
+        let Some(data) = read_cached(&self.file_for(&stem), cap, &self.cached_reads) else {
+            return CachedRead::Wait;
+        };
+        let Some((stored_key, mut image)) = parse_entry(&data, &self.entry_key) else {
+            return CachedRead::Wait;
+        };
+        if stored_key != key {
+            return CachedRead::Wait;
+        }
+        // As in `get_with_id`: a record removed or replaced
+        // while the read ran may have been a purged copy's.
+        let inner = self.inner.lock().unwrap();
+        let Some(record) = inner.entries.get(key).filter(|record| record.id == id) else {
+            return CachedRead::Miss;
+        };
+        image.groups = with_groups(&image.groups, &record.groups);
+        CachedRead::Hit(image, id)
+    }
+
+    /// Test-only: from now on the page cache holds none of the
+    /// entries (`true`), as for a disk that is stuck on every
+    /// read, or holds them again (`false`).
+    #[cfg(test)]
+    pub(crate) fn set_uncached(&self, uncached: bool) {
+        self.uncached.store(uncached, Ordering::Relaxed);
+    }
+
+    /// Test-only: whether [`DiskStore::get_cached`] still reads
+    /// with no wait (issue #797): the directory check found the
+    /// volume local, and no answer since has turned the reads
+    /// off.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn reads_with_no_wait(&self) -> bool {
+        self.cached_reads.on.load(Ordering::Relaxed)
+    }
+
+    /// Test-only: take every permit of the reads with no wait,
+    /// as reads stuck in the kernel would hold them, until the
+    /// permits are dropped.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn hold_cached_read_permits(&self) -> Vec<CachedReadPermit<'_>> {
+        std::iter::from_fn(|| self.cached_reads.permit()).collect()
+    }
+
+    /// Test-only: the opens the reads with no wait have made.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn cached_read_opens(&self) -> usize {
+        self.cached_reads.opens.load(Ordering::Relaxed)
     }
 
     /// Read the copy indexed under `key`, with its record id.
@@ -4445,6 +4788,27 @@ pub(crate) fn parse_tombstone(data: &[u8], entry_key: &[u8]) -> Option<Tombstone
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reads_with_no_wait_are_made_only_on_a_local_volume() {
+        // Issue #797: on a network or FUSE mount, even the open
+        // of a file the kernel has cached can wait on a server.
+        let reads = CachedReads::default();
+        reads.check(Path::new("/proc"));
+        assert!(!reads.on.load(Ordering::Relaxed), "procfs counted as local");
+        reads.on.store(true, Ordering::Relaxed);
+        reads.learn(rustix::io::Errno::AGAIN);
+        assert!(
+            reads.on.load(Ordering::Relaxed),
+            "a read that would wait turned them off"
+        );
+        reads.learn(rustix::io::Errno::OPNOTSUPP);
+        assert!(
+            !reads.on.load(Ordering::Relaxed),
+            "no RWF_NOWAIT left them on"
+        );
+    }
 
     #[test]
     fn the_write_probe_accepts_writable_and_rejects_unwritable_dirs() {
@@ -6863,6 +7227,119 @@ mod tests {
             "the link is deleted like a corrupt entry"
         );
         assert!(target.is_file(), "the link's target is left alone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_read_with_no_wait_serves_only_a_regular_entry_of_its_own_key() {
+        // Issue #797, keeping issue #545: the read a request
+        // makes on its own task opens and checks what is at the
+        // entry path as a slot's read does. It does not follow a
+        // symlink, even to the key's own valid copy, does not
+        // wait on a FIFO with a writer, reads nothing that is not
+        // a regular file, and serves no copy of another key, none
+        // past its size limit and none whose record went. Each is
+        // left to the slot's read, which removes what is not the
+        // key's entry, and none turns the reads off.
+        use rustix::fs::{Mode, OFlags};
+        let dir = temp_dir("cached-kinds");
+        let store = DiskStore::open(&dir, 1_000_000, test_entry_key()).unwrap();
+        store.put("k", &image(b"payload"));
+        if !store.cached_reads.on.load(Ordering::Relaxed) {
+            eprintln!("skipped: this volume takes no reads without a wait");
+            return;
+        }
+        let id = match store.get_cached("k") {
+            CachedRead::Hit(image, id) => {
+                assert_eq!(image.bytes.as_ref(), b"payload");
+                id
+            }
+            other => panic!("the cached entry read {other:?}"),
+        };
+        let waits = |read: CachedRead| matches!(read, CachedRead::Wait);
+        let path = store.file_for(&key_stem("k"));
+        let moved = dir.join("moved-entry");
+        std::fs::rename(&path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &path).unwrap();
+        assert!(waits(store.get_cached("k")), "a symlink was followed");
+        std::fs::remove_file(&path).unwrap();
+        store.put("other", &image(b"other"));
+        std::fs::copy(store.file_for(&key_stem("other")), &path).unwrap();
+        assert!(waits(store.get_cached("k")), "another key's copy served");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(waits(store.get_cached("k")), "a directory was read");
+        std::fs::remove_dir(&path).unwrap();
+        make_fifo(&path);
+        // A write end opens without waiting only while the FIFO
+        // has a reader, so a reader opens first.
+        let flags = OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let reader = rustix::fs::open(&path, OFlags::RDONLY | flags, Mode::empty()).unwrap();
+        let writer = rustix::fs::open(&path, OFlags::WRONLY | flags, Mode::empty()).unwrap();
+        drop(reader);
+        let read = unparked(&path, Some(writer), "a read with no wait", || {
+            store.get_cached("k")
+        });
+        assert!(waits(read), "a FIFO was read");
+        assert!(store.cached_reads.on.load(Ordering::Relaxed));
+        // The slot's read removes the FIFO as before.
+        assert!(store.get("k").is_none());
+        assert!(!store.contains("k"));
+        assert!(std::fs::symlink_metadata(&path).is_err());
+        // A copy past the limit is read through a slot.
+        let large = vec![7u8; CACHED_READ_MAX + 1];
+        store.put("large", &image(&large));
+        assert!(waits(store.get_cached("large")), "a large copy read");
+        assert_eq!(store.get("large").unwrap().bytes.as_ref(), &large[..]);
+        // A copy whose record went is a miss, as for a slot.
+        store.put("k", &image(b"payload"));
+        assert!(!store.forget_if("k", id), "the old record came back");
+        let CachedRead::Hit(_, id) = store.get_cached("k") else {
+            panic!("the rewritten entry was not read");
+        };
+        assert!(store.forget_if("k", id));
+        assert!(matches!(store.get_cached("k"), CachedRead::Miss));
+        assert!(matches!(store.get_cached("unknown"), CachedRead::Miss));
+        assert!(store.cached_reads.on.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_read_with_no_wait_opens_another_users_entry_again_without_o_noatime() {
+        // Issue #797: a file another user owns refuses O_NOATIME
+        // with EPERM, as an entry directory a deployment copied
+        // in as another user would. The read opens it again
+        // without the flag and serves it, the opens go without
+        // it from then on, and the reads stay on. Making such a
+        // file needs root, so the store refuses the flag here as
+        // the kernel does.
+        let dir = temp_dir("cached-owner");
+        let store = DiskStore::open(&dir, 1_000_000, test_entry_key()).unwrap();
+        store.put("k", &image(b"payload"));
+        if !store.cached_reads.on.load(Ordering::Relaxed) {
+            eprintln!("skipped: this volume takes no reads without a wait");
+            return;
+        }
+        let reads = &store.cached_reads;
+        reads.owned_by_another.store(true, Ordering::Relaxed);
+        let hit = |opens: usize| {
+            let before = store.cached_read_opens();
+            let read = store.get_cached("k");
+            assert!(
+                matches!(&read, CachedRead::Hit(image, _) if image.bytes.as_ref() == b"payload"),
+                "another user's entry read {read:?}"
+            );
+            assert_eq!(store.cached_read_opens() - before, opens);
+        };
+        hit(2);
+        assert!(reads.updates_atime.load(Ordering::Relaxed));
+        assert!(
+            reads.on.load(Ordering::Relaxed),
+            "EPERM turned the reads off"
+        );
+        hit(1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

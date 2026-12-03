@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use super::{AppState, background};
 use crate::cache::CachedImage;
+use crate::storage::CachedRead;
 
 #[cfg(doc)]
 use super::{SHARED_GROUP_WRITES_WAITING, SHARED_PUTS_AT_ONCE};
@@ -639,14 +640,18 @@ pub(in crate::server) fn memory_hit(
 /// promoted through this chain past that check, and the
 /// policy is fixed for the server's life.
 ///
-/// The disk tier is waited for within `budget` (issue
-/// #572): a lookup that finds no disk slot, or whose read
-/// does not answer, before the budget runs out goes on to
-/// the shared tier, and its task promotes nothing. A
-/// request learns groups only when it is served a copy, so
-/// one dropped while it waits owes no tier anything.
-/// Returns the image and the `Cache-Status` value for
-/// the tier that served it.
+/// A disk copy the kernel holds whole, path and bytes, is
+/// read on the request's own task with no I/O, while one of
+/// the permits of those reads is free (issue #797, see
+/// [`crate::storage::DiskStore::get_cached`]). Any other is
+/// read on the blocking pool under a disk slot,
+/// waited for within `budget` (issue #572): a lookup that
+/// finds no disk slot, or whose read does not answer, before
+/// the budget runs out goes on to the shared tier, and its
+/// task promotes nothing. A request learns groups only when
+/// it is served a copy, so one dropped while it waits owes no
+/// tier anything. Returns the image and the `Cache-Status`
+/// value for the tier that served it.
 pub(in crate::server) async fn lookup_tiers_within(
     state: &Arc<AppState>,
     cache_key: &str,
@@ -663,46 +668,19 @@ pub(in crate::server) async fn lookup_tiers_within(
         return None;
     }
     if let Some(store) = &state.store
-        && store.contains(cache_key)
         && !budget.spent()
     {
-        // The slot is taken before the task starts, so no task
-        // is left waiting for one, and at most one per slot
-        // can be stuck in the kernel.
-        match budget.spend(store.permit()).await {
-            None => store.note_stall(crate::storage::Stall::LookupSlot),
-            Some(None) => {}
-            Some(Some(permit)) => {
-                // The disk hit and everything it owes the other
-                // tiers run in a spawned task (issue #347):
-                // dropping this request's JoinHandle detaches
-                // the task instead of cancelling it, so a
-                // client that disconnects while the disk
-                // answers still has its hit's groups learned
-                // (issue #350). Tracked like every detached
-                // task (issue #463).
-                let answer = Arc::new(LookupAnswer::default());
-                let mut task = state.background.spawn(lookup_disk_tier(
-                    state.clone(),
-                    snapshot,
-                    cache_key.to_string(),
-                    groups.to_vec(),
-                    permit,
-                    answer.clone(),
-                ));
-                match budget.spend(&mut task).await {
-                    Some(Ok(Some(image))) => return Some((image, DISK_HIT)),
-                    Some(_) => {}
-                    None if answer.abandon() => store.note_stall(crate::storage::Stall::LookupRead),
-                    // The task took its answer first: only memory
-                    // work is left in it.
-                    None => {
-                        if let Ok(Some(image)) = task.await {
-                            return Some((image, DISK_HIT));
-                        }
-                    }
-                }
+        let read = match store.get_cached(cache_key) {
+            // Read from the page cache (issue #797): served here,
+            // with no slot and no hand-off to the blocking pool.
+            CachedRead::Hit(image, id) => {
+                cached_disk_hit(state, snapshot, cache_key, groups, image, id)
             }
+            CachedRead::Miss => None,
+            CachedRead::Wait => lookup_disk_slot(state, snapshot, cache_key, groups, budget).await,
+        };
+        if let Some(image) = read {
+            return Some((image, DISK_HIT));
         }
     }
     if let Some(shared) = &state.shared_store
@@ -794,14 +772,125 @@ pub(in crate::server) async fn lookup_tiers_within(
     None
 }
 
+/// The disk lookup of [`lookup_tiers_within`] for a copy that
+/// cannot be read without a wait: take a disk slot, then read
+/// the copy on the blocking pool in [`lookup_disk_tier`]'s
+/// task, both within `budget`. Returns the image on a hit.
+async fn lookup_disk_slot(
+    state: &Arc<AppState>,
+    snapshot: u64,
+    cache_key: &str,
+    groups: &[String],
+    budget: &mut DiskBudget,
+) -> Option<CachedImage> {
+    let store = state.store.as_ref()?;
+    // The slot is taken before the task starts, so no task
+    // is left waiting for one, and at most one per slot
+    // can be stuck in the kernel.
+    let permit = match budget.spend(store.permit()).await {
+        None => {
+            store.note_stall(crate::storage::Stall::LookupSlot);
+            return None;
+        }
+        Some(permit) => permit?,
+    };
+    // The disk hit and everything it owes the other tiers run
+    // in a spawned task (issue #347): dropping this request's
+    // JoinHandle detaches the task instead of cancelling it,
+    // so a client that disconnects while the disk answers
+    // still has its hit's groups learned (issue #350). Tracked
+    // like every detached task (issue #463).
+    let answer = Arc::new(LookupAnswer::default());
+    let mut task = state.background.spawn(lookup_disk_tier(
+        state.clone(),
+        snapshot,
+        cache_key.to_string(),
+        groups.to_vec(),
+        permit,
+        answer.clone(),
+    ));
+    match budget.spend(&mut task).await {
+        Some(read) => read.ok().flatten(),
+        None if answer.abandon() => {
+            store.note_stall(crate::storage::Stall::LookupRead);
+            None
+        }
+        // The task took its answer first: only memory work is
+        // left in it.
+        None => task.await.ok().flatten(),
+    }
+}
+
+/// A disk hit [`crate::storage::DiskStore::get_cached`] read
+/// on the request's own task (issue #797): the purge guard's
+/// check [`lookup_disk_tier`] makes on the blocking pool, then
+/// what [`finish_disk_hit`] does. Nothing here waits, so a
+/// request dropped meanwhile cannot leave it half done.
+fn cached_disk_hit(
+    state: &AppState,
+    snapshot: u64,
+    key: &str,
+    groups: &[String],
+    image: CachedImage,
+    id: u64,
+) -> Option<CachedImage> {
+    let store = state.store.as_ref()?;
+    if state
+        .purge_guard
+        .running_covers(key, &image.groups, image.written)
+    {
+        // As in `lookup_disk_tier`: queued, and the drain kicked.
+        store.forget_if(key, id);
+        store.kick();
+        return None;
+    }
+    finish_disk_hit(state, snapshot, key, groups, image, id)
+}
+
+/// What a disk hit owes once its copy is read: learn the
+/// request's groups in the index under the purge guard, then
+/// pay what the hit owes the other tiers: the group write-back
+/// to the shared tier and the promotion into memory, in that
+/// order. `None` when the record is no longer copy `id`.
+fn finish_disk_hit(
+    state: &AppState,
+    snapshot: u64,
+    key: &str,
+    groups: &[String],
+    mut image: CachedImage,
+    id: u64,
+) -> Option<CachedImage> {
+    let store = state.store.as_ref()?;
+    let hit = store.learn_hit(key, id, groups)?;
+    image.groups = hit.groups;
+    if (hit.grew || hit.owed)
+        // The record grew, or a skipped write left the bucket
+        // copy without some of its groups: the shared tier's
+        // copy learns them (issue #350). A write-back skipped
+        // past the waiting cap leaves the debt with the record
+        // again, for the next hit (issue #709).
+        && spawn_shared_put(state, snapshot, key, image.clone(), SharedWrite::Groups) == Sent::Owed
+    {
+        store.owe_shared(key, id);
+    }
+    if hit.grew
+        && state
+            .purge_guard
+            .write_covered(snapshot, key, &image.groups, image.written)
+    {
+        store.forget_if(key, id);
+    }
+    let took = promote_memory_tier(state, snapshot, key, &image);
+    teach_slower_tiers(state, snapshot, key, &image, took);
+    store.kick();
+    Some(image)
+}
+
 /// The disk tier's half of [`lookup_tiers_within`], run as its
 /// own task under the disk slot its request took, so a
 /// dropped request cannot strand it mid-chain: read the
-/// entry, and if the request is still waiting for it, learn
-/// the request's groups in the index under the purge guard,
-/// then pay what the hit owes the other tiers: the group
-/// write-back to the shared tier and the promotion into
-/// memory, in that order. A request that went on without
+/// entry, and if the request is still waiting for it, do what
+/// [`finish_disk_hit`] does. A request that went on without
 /// the answer (issue #572) leaves the task nothing to do.
 /// Returns the image on a hit.
 async fn lookup_disk_tier(
@@ -815,7 +904,7 @@ async fn lookup_disk_tier(
     let store = state.store.clone()?;
     let guard = state.purge_guard.clone();
     let read_key = key.clone();
-    let (mut image, id) = store
+    let (image, id) = store
         .blocking_with(permit, move |store| {
             let (image, id) = store.get_with_id(&read_key)?;
             if guard.running_covers(&read_key, &image.groups, image.written) {
@@ -834,29 +923,7 @@ async fn lookup_disk_tier(
     if !answer.take() {
         return None;
     }
-    let hit = store.learn_hit(&key, id, &groups)?;
-    image.groups = hit.groups;
-    if (hit.grew || hit.owed)
-        // The record grew, or a skipped write left the bucket
-        // copy without some of its groups: the shared tier's
-        // copy learns them (issue #350). A write-back skipped
-        // past the waiting cap leaves the debt with the record
-        // again, for the next hit (issue #709).
-        && spawn_shared_put(&state, snapshot, &key, image.clone(), SharedWrite::Groups) == Sent::Owed
-    {
-        store.owe_shared(&key, id);
-    }
-    if hit.grew
-        && state
-            .purge_guard
-            .write_covered(snapshot, &key, &image.groups, image.written)
-    {
-        store.forget_if(&key, id);
-    }
-    let took = promote_memory_tier(&state, snapshot, &key, &image);
-    teach_slower_tiers(&state, snapshot, &key, &image, took);
-    store.kick();
-    Some(image)
+    finish_disk_hit(&state, snapshot, &key, &groups, image, id)
 }
 
 /// Store a fresh render in every tier under the purge

@@ -281,31 +281,36 @@ fn w3_gray_blur_matches_crate() {
     }
 }
 
+/// The seven turns and mirrors, each beside the image crate's
+/// own operation it stands for: the crate's `rotate90` then
+/// `fliph` for the transpose, `rotate270` then `fliph` for the
+/// transverse.
+type Perm = (
+    &'static str,
+    fn(DynamicImage) -> DynamicImage,
+    fn(&DynamicImage) -> DynamicImage,
+);
+const PERMS: [Perm; 7] = [
+    ("rotate90", rotate90_fast, |v| v.rotate90()),
+    ("rotate180", rotate180_fast, |v| v.rotate180()),
+    ("rotate270", rotate270_fast, |v| v.rotate270()),
+    ("fliph", fliph_fast, |v| v.fliph()),
+    ("flipv", flipv_fast, |v| v.flipv()),
+    ("transpose", transpose_fast, |v| v.rotate90().fliph()),
+    ("transverse", transverse_fast, |v| v.rotate270().fliph()),
+];
+
 #[test]
 fn w3_perms_match_crate() {
     // 1601x901 RGB is above the fast-path size gate, so
-    // these exercise the tiled/banded code, not the
-    // fallback; the small size exercises the fallback.
+    // these exercise the tiled/banded code; the small sizes
+    // exercise what a frame under it takes.
     for (w, h) in [(1601u32, 901u32), (333, 257), (64, 48)] {
         let base = photo(w, h);
         for v in variants(&base) {
-            assert_eq!(
-                bytes(&rotate90_fast(&v)),
-                bytes(&v.rotate90()),
-                "r90 {w}x{h}"
-            );
-            assert_eq!(
-                bytes(&rotate180_fast(&v)),
-                bytes(&v.rotate180()),
-                "r180 {w}x{h}"
-            );
-            assert_eq!(
-                bytes(&rotate270_fast(&v)),
-                bytes(&v.rotate270()),
-                "r270 {w}x{h}"
-            );
-            assert_eq!(bytes(&fliph_fast(&v)), bytes(&v.fliph()), "fliph {w}x{h}");
-            assert_eq!(bytes(&flipv_fast(&v)), bytes(&v.flipv()), "flipv {w}x{h}");
+            for (name, ours, crates) in PERMS {
+                assert_eq!(raw(&ours(v.clone())), raw(&crates(&v)), "{name} {w}x{h}");
+            }
         }
     }
     // Single-channel frames need 2000x2000 to clear the
@@ -316,24 +321,67 @@ fn w3_perms_match_crate() {
         DynamicImage::ImageLuma8(big.to_luma8()),
         DynamicImage::ImageLumaA8(big.to_luma_alpha8()),
     ] {
-        assert_eq!(
-            bytes(&rotate90_fast(&v)),
-            bytes(&v.rotate90()),
-            "r90 luma big"
-        );
-        assert_eq!(
-            bytes(&rotate180_fast(&v)),
-            bytes(&v.rotate180()),
-            "r180 luma big"
-        );
-        assert_eq!(
-            bytes(&rotate270_fast(&v)),
-            bytes(&v.rotate270()),
-            "r270 luma big"
-        );
-        assert_eq!(bytes(&fliph_fast(&v)), bytes(&v.fliph()), "fliph luma big");
-        assert_eq!(bytes(&flipv_fast(&v)), bytes(&v.flipv()), "flipv luma big");
+        for (name, ours, crates) in PERMS {
+            assert_eq!(raw(&ours(v.clone())), raw(&crates(&v)), "{name} luma big");
+        }
     }
+}
+
+/// Every turn and mirror writes the image crate's bytes, size,
+/// layout and colour space (issue #809), for every layout, at
+/// sizes from one pixel to one-pixel lines and frames on both
+/// sides of the size gate: a frame under it is mirrored or
+/// turned half round where it is, or turned a quarter a block
+/// of rows at a time, and a larger one is copied in bands or
+/// turned a block at a time; the 16-bit and float layouts take
+/// the crate's loops, or its in-place flip. The frames carry a
+/// colour space other than the default, which a turn into a
+/// frame of its own must carry over as the crate's do.
+#[test]
+fn every_perm_matches_the_crate_at_every_size() {
+    let block = ROT90_BLOCK_ROWS as u32;
+    let mut sizes = vec![
+        (1u32, 1u32),
+        (1, 2),
+        (2, 1),
+        (1, 37),
+        (37, 1),
+        (2, 2),
+        (3, 3),
+        (7, 5),
+        (5, 7),
+        (block - 1, block + 1),
+        (block + 1, 2 * block - 1),
+        (3 * block + 5, 3),
+        (333, 257),
+        (257, 333),
+    ];
+    // Just under and just past the gate in RGB: 1154x1155 is
+    // 3,998,610 subpixels, 1155x1155 4,002,075; and a frame
+    // whose rows are more than the threads' bands.
+    sizes.extend([(1154, 1155), (1155, 1155), (1601, 901), (901, 1601)]);
+    let mut checked = 0;
+    for (w, h) in sizes {
+        let base = photo(w, h);
+        let mut images = variants(&base);
+        if u64::from(w) * u64::from(h) <= 100_000 {
+            images.extend(deep_variants(&base));
+        }
+        for mut img in images {
+            let _ = img.set_color_space(image::metadata::Cicp::DISPLAY_P3);
+            for (name, ours, crates) in PERMS {
+                let want = crates(&img);
+                assert_eq!(
+                    raw(&ours(img.clone())),
+                    raw(&want),
+                    "{name} of {:?} at {w}x{h}",
+                    img.color()
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 7 * (14 * 10 + 4 * 4));
 }
 
 /// [`fliph_in_place`] writes what the crate's `fliph` writes, in
@@ -341,7 +389,9 @@ fn w3_perms_match_crate() {
 /// themselves, in one pass or in bands over threads, the others
 /// take the crate's own in-place flip. The sizes run from one
 /// pixel to frames past the size the bands start at, and to
-/// frames with fewer rows than there are bands.
+/// frames with fewer rows than there are bands. [`flipv_fast`],
+/// which swaps the rows of an 8-bit frame where they are at any
+/// size, is held to the crate's `flipv` on the same frames.
 #[test]
 fn fliph_in_place_writes_what_fliph_writes() {
     let mut checked = 0;
@@ -363,20 +413,39 @@ fn fliph_in_place_writes_what_fliph_writes() {
             let mut got = img.clone();
             fliph_in_place(&mut got);
             assert_eq!(raw(&got), raw(&img.fliph()), "{w}x{h} {:?}", img.color());
+            assert_eq!(
+                raw(&flipv_fast(img.clone())),
+                raw(&img.flipv()),
+                "flipv {w}x{h} {:?}",
+                img.color()
+            );
             checked += 1;
         }
     }
     assert_eq!(checked, 5 * 10 + 2 * 4);
 }
 
-/// The block rotation of issue #648 is the crate's `rotate90`
-/// for every pixel layout the fast path takes, at any size:
-/// under one block of output rows, on both sides of a block
-/// boundary, sides that are no multiple of it, and one-pixel
-/// lines. The kernel is called directly, so these small frames
-/// run it, where `rotate90_fast` would hand them to the crate.
+/// The block quarter turns of issues #648 and #809, and the
+/// banded ones a frame past the gate takes, are the crate's for
+/// every pixel layout the fast path takes, at any size: under
+/// one block of output rows, on both sides of a block boundary,
+/// sides that are no multiple of it, and one-pixel lines. The
+/// kernels are called directly, whatever the size: the block 90
+/// degree turn, the block 270 degree turn a frame under the gate
+/// takes, the transpose and the transverse, then the banded 270
+/// degree turn and the banded transverse.
 #[test]
-fn rotate90_blocks_match_crate_at_any_size() {
+fn quarter_turn_blocks_match_crate_at_any_size() {
+    fn turned<const CH: usize>(raw: &[u8], w: usize, h: usize, kernel: usize) -> Vec<u8> {
+        match kernel {
+            0 => run_perm::<CH>(raw, w, h, rot90_px),
+            1 => run_perm::<CH>(raw, w, h, rot270_block),
+            2 => run_perm::<CH>(raw, w, h, transpose_px),
+            3 => run_perm::<CH>(raw, w, h, transverse_px),
+            4 => run_perm::<CH>(raw, w, h, rot270_px),
+            _ => run_perm::<CH>(raw, w, h, transverse_banded),
+        }
+    }
     let block = ROT90_BLOCK_ROWS as u32;
     let mut sizes = vec![(1, 1), (1, 2), (2, 1), (1, 37), (37, 1), (3, 100), (100, 3)];
     for side in [
@@ -395,23 +464,35 @@ fn rotate90_blocks_match_crate_at_any_size() {
         let base = photo(w, h);
         let (uw, uh) = (w as usize, h as usize);
         for v in variants(&base) {
-            let got = match &v {
-                DynamicImage::ImageLuma8(i) => run_perm::<1>(i.as_raw(), uw, uh, rot90_px),
-                DynamicImage::ImageLumaA8(i) => run_perm::<2>(i.as_raw(), uw, uh, rot90_px),
-                DynamicImage::ImageRgb8(i) => run_perm::<3>(i.as_raw(), uw, uh, rot90_px),
-                DynamicImage::ImageRgba8(i) => run_perm::<4>(i.as_raw(), uw, uh, rot90_px),
-                other => panic!("an 8-bit layout was expected, not {:?}", other.color()),
-            };
-            let (_, size, want) = bytes(&v.rotate90());
-            assert_eq!(size, (h, w), "{:?} at {w}x{h}", v.color());
-            assert_eq!(got, want, "{:?} at {w}x{h}", v.color());
-            compared += 1;
+            for (kernel, want) in [
+                v.rotate90(),
+                v.rotate270(),
+                v.rotate90().fliph(),
+                v.rotate270().fliph(),
+                v.rotate270(),
+                v.rotate270().fliph(),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let got = match &v {
+                    DynamicImage::ImageLuma8(i) => turned::<1>(i.as_raw(), uw, uh, kernel),
+                    DynamicImage::ImageLumaA8(i) => turned::<2>(i.as_raw(), uw, uh, kernel),
+                    DynamicImage::ImageRgb8(i) => turned::<3>(i.as_raw(), uw, uh, kernel),
+                    DynamicImage::ImageRgba8(i) => turned::<4>(i.as_raw(), uw, uh, kernel),
+                    other => panic!("an 8-bit layout was expected, not {:?}", other.color()),
+                };
+                let (_, size, want) = bytes(want);
+                assert_eq!(size, (h, w), "{:?} at {w}x{h}", v.color());
+                assert_eq!(got, want, "kernel {kernel}, {:?} at {w}x{h}", v.color());
+                compared += 1;
+            }
         }
     }
-    assert_eq!(compared, 39 * 4);
+    assert_eq!(compared, 39 * 4 * 6);
 }
 
-/// `rotate90_fast` on both sides of its size gate, at sides
+/// `rotate90_fast` on both sides of the size gate, at sides
 /// that are no multiple of the block, and on one-pixel lines
 /// long enough to pass the gate. 16-bit frames keep the
 /// crate's own loop, as they do for the other permutations.
@@ -421,7 +502,7 @@ fn rotate90_blocks_match_crate_at_any_size() {
 fn rotate90_fast_matches_crate_around_the_size_gate() {
     let same = |v: &DynamicImage| {
         assert_eq!(
-            bytes(&rotate90_fast(v)),
+            bytes(&rotate90_fast(v.clone())),
             bytes(&v.rotate90()),
             "{:?} at {}x{}",
             v.color(),
@@ -452,7 +533,7 @@ fn rotate90_fast_matches_crate_around_the_size_gate() {
     // crate's loop all the same.
     let deep = DynamicImage::ImageRgb16(photo(901, 741).to_rgb16());
     assert!(deep.as_bytes().len() >= PERM_FAST_MIN_SUBPIXELS);
-    let turned = rotate90_fast(&deep);
+    let turned = rotate90_fast(deep.clone());
     assert_eq!(turned.color(), image::ColorType::Rgb16);
     assert_eq!(turned.as_bytes(), deep.rotate90().as_bytes());
 }
@@ -460,10 +541,10 @@ fn rotate90_fast_matches_crate_around_the_size_gate() {
 /// `filters:rotate(90)` takes the block quarter turn of issue
 /// #648 (issue #661), as `rotate(180)` and `rotate(270)` take
 /// theirs: the image crate's bytes on every 8-bit layout, past
-/// the size gate and under it, at odd sizes, and however the
-/// angle is spelled. A frame under the gate and a 16-bit frame
-/// keep the crate's loop. The two write the same bytes, so the
-/// count of block turns says which one ran.
+/// the size gate and under it (issue #809), at odd sizes, and
+/// however the angle is spelled. A 16-bit frame keeps the
+/// crate's loop. The two write the same bytes, so the count of
+/// block turns says which one ran.
 #[test]
 fn rotate_90_filter_takes_the_block_turn_and_matches_the_crate() {
     let turn = |img: &DynamicImage, degrees: f32| {
@@ -490,7 +571,7 @@ fn rotate_90_filter_takes_the_block_turn_and_matches_the_crate() {
                 let (out, block_turns) = turn(&v, degrees);
                 let what = format!("rotate({degrees}) of {:?} at {w}x{h}", v.color());
                 assert_eq!(bytes(&out), bytes(&v.rotate90()), "{what}");
-                assert_eq!(block_turns, usize::from(past), "{what}");
+                assert_eq!(block_turns, 1, "{what}");
             }
             if past {
                 past_gate += 1;

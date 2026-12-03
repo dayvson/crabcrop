@@ -266,17 +266,32 @@ fn sizes(answer: &Answer) -> Result<(Sizes, ImageFormat), String> {
 }
 
 /// The decode stage as a render runs it: the frame the chain
-/// starts from, and the full size it stands for when the
-/// frame is a reduced one.
+/// starts from, turned upright, and the full size it stands for
+/// when the frame is a reduced one.
 fn decode_stage(
     bytes: &[u8],
     ops: &[Operation],
     ctx: &ProcessContext<'_>,
 ) -> Result<(DynamicImage, Option<Reduced>), EngineError> {
+    let (img, reduced, orientation) = decode_stage_unturned(bytes, ops, ctx)?;
+    match orientation {
+        Some(orientation) => Ok((crate::engine::apply_orientation(img, orientation), reduced)),
+        None => Ok((img, reduced)),
+    }
+}
+
+/// [`decode_stage`] as the decode hands it on: a frame decoded
+/// at full size comes as it is stored, with the EXIF
+/// orientation still to apply (issue #805).
+fn decode_stage_unturned(
+    bytes: &[u8],
+    ops: &[Operation],
+    ctx: &ProcessContext<'_>,
+) -> Result<(DynamicImage, Option<Reduced>, Option<u32>), EngineError> {
     let directives = RequestDirectives::analyze(ops);
     let source = Engine::sniff_source(bytes)?;
     match Engine::decode_source(&source, ops, ctx, &directives, false)? {
-        Decoded::Still(img, _, reduced) => Ok((img, reduced)),
+        Decoded::Still(img, _, reduced, orientation) => Ok((img, reduced, orientation)),
         Decoded::Rendered(_) => panic!("a still source rendered as an animation"),
     }
 }
@@ -285,9 +300,9 @@ fn decode_stage(
 /// get, and the source size the render reports.
 fn chain(bytes: &[u8], ops: &[Operation]) -> Result<(DynamicImage, (u32, u32)), EngineError> {
     let ctx = ProcessContext::default();
-    let (img, reduced) = decode_stage(bytes, ops, &ctx)?;
+    let (img, reduced, orientation) = decode_stage_unturned(bytes, ops, &ctx)?;
     let directives = RequestDirectives::analyze(ops);
-    let (outcome, source) = Engine::still_chain(img, reduced, ops, &ctx, &directives)?;
+    let (outcome, source) = Engine::still_chain(img, reduced, orientation, ops, &ctx, &directives)?;
     Ok((outcome.img, source))
 }
 
@@ -321,7 +336,7 @@ impl Source {
         [
             sizes(chain(&self.bytes, ops)),
             sizes(
-                Engine::still_chain(self.full.clone(), None, ops, &ctx, &directives)
+                Engine::still_chain(self.full.clone(), None, None, ops, &ctx, &directives)
                     .map(|(outcome, source)| (outcome.img, source)),
             ),
         ]
@@ -1855,7 +1870,7 @@ fn a_passed_deadline_stops_the_request_before_a_second_decode() {
     let sniffed = Engine::sniff_source(&source).unwrap();
     assert!(matches!(
         Engine::decode_source(&sniffed, &ops, &ctx, &directives, false),
-        Ok(Decoded::Still(_, _, Some(reduced))) if reduced.full == (240, 160)
+        Ok(Decoded::Still(_, _, Some(reduced), _)) if reduced.full == (240, 160)
     ));
 }
 
