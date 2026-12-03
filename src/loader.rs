@@ -451,9 +451,6 @@ struct BodyCharge<'a> {
     /// Whether the body fell behind (see [`BodyCharge::judge`])
     /// and is charged as its bytes arrive.
     behind: bool,
-    /// Whether the body's buffer holds room reserved for its
-    /// grant (see [`BodyCharge::make_room`]).
-    reserved: bool,
     finished: bool,
 }
 
@@ -480,7 +477,6 @@ impl<'a> BodyCharge<'a> {
             window: None,
             slot: None,
             behind: false,
-            reserved: false,
             finished: false,
         }
     }
@@ -637,20 +633,21 @@ impl<'a> BodyCharge<'a> {
     fn make_room(&mut self, body: &mut Vec<u8>, received: usize) {
         if self.sized && !self.behind && received <= self.length && body.capacity() < received {
             body.reserve_exact(self.granted - body.len());
-            self.reserved = true;
         }
     }
 
-    /// Give back the room `body` holds past its bytes, when
-    /// [`BodyCharge::make_room`] reserved room for a grant:
-    /// once the body falls behind and its charge drops to the
-    /// bytes it has received, and at its end, when it ended
-    /// short of its length or ran past it.
-    fn release_room(&mut self, body: &mut Vec<u8>) {
-        if self.reserved && body.capacity() > body.len() {
+    /// Give back the room `body` holds past its bytes, for a
+    /// body whose length is known (see
+    /// [`BodyCharge::make_room`]): once it falls behind and its
+    /// charge drops to the bytes it has received, and at its
+    /// end, so one that grew its buffer after falling behind,
+    /// or ran past its length, ends holding its bytes alone. A
+    /// body that declares no length keeps its buffer as it
+    /// grew.
+    fn release_room(&self, body: &mut Vec<u8>) {
+        if self.sized && body.capacity() > body.len() {
             body.shrink_to_fit();
         }
-        self.reserved = false;
     }
 
     /// Keep exactly the `received` bytes of a complete body.
@@ -2472,7 +2469,7 @@ impl Loader {
             }
             body.extend_from_slice(&buf[..n]);
         }
-        if let Some(mut part) = part {
+        if let Some(part) = part {
             part.release_room(&mut body);
             part.finish(body.len());
         }
@@ -6227,6 +6224,50 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn a_charged_body_that_falls_behind_and_resumes_ends_in_a_buffer_of_its_length() {
+        // A body of known length that falls behind is charged
+        // its bytes as they arrive and grows its buffer as they
+        // do (issue #819). Once it resumes and ends, the buffer
+        // is trimmed to its length, as a body that kept up ends:
+        // here 1,200,000 of 3,000,000 bytes, a pause of more
+        // than a window, then the rest.
+        let length = 3_000_000;
+        let body: Vec<u8> = (0..length).map(|i| i as u8).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sent = body.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {length}\r\n\r\n"
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(&sent[..1_200_000]).await;
+            sleep(BODY_GRANT * 2 + Duration::from_millis(500)).await;
+            let _ = socket.write_all(&sent[1_200_000..]).await;
+        });
+        let budget = SourceBudget::new(16 << 20);
+        let loader = Loader::new(8 << 20, Duration::from_secs(10))
+            .unwrap()
+            .with_source_budget(budget.clone());
+        let charge = budget.charge(Duration::from_secs(1));
+        let got = loader
+            .load_media_charged(
+                &format!("http://{addr}/a.png"),
+                MediaAdmission::default(),
+                &charge,
+                &LoopEntries::default(),
+            )
+            .await
+            .unwrap();
+        assert!(got == body);
+        assert_eq!(charge.bytes(), length);
+        assert_eq!(got.capacity(), length);
     }
 
     #[tokio::test]
