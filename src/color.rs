@@ -74,7 +74,8 @@ pub fn extract_source_meta(bytes: &[u8], preserve: bool) -> SourceMeta {
 
 /// Walk JPEG segments up to SOS, collecting the ICC chunks
 /// (reassembled in sequence order) and, when `preserve` is
-/// set, EXIF, XMP, and the Photoshop segment.
+/// set, EXIF, XMP, and the Photoshop segment. Fill bytes
+/// ahead of a marker are skipped (issue #855).
 fn extract_jpeg_meta(bytes: &[u8], preserve: bool) -> SourceMeta {
     let mut meta = SourceMeta::default();
     let mut icc_chunks: Vec<(u8, Vec<u8>)> = Vec::new();
@@ -84,6 +85,14 @@ fn extract_jpeg_meta(bytes: &[u8], preserve: bool) -> SourceMeta {
             break;
         }
         let marker = bytes[pos + 1];
+        if marker == 0xFF {
+            // A fill byte: any number of 0xFF may precede a
+            // marker's code (T.81 B.1.1.2). Each one moves the
+            // walk a byte on, so a run of them ends with the
+            // data at the latest.
+            pos += 1;
+            continue;
+        }
         if marker == 0xDA || marker == 0xD9 {
             break; // SOS or EOI: the metadata region ended
         }
@@ -3037,6 +3046,197 @@ mod tests {
         let meta = extract_source_meta(&png, true);
         assert_eq!(meta.exif_tiff.as_deref(), Some(b"MM".as_slice()));
         assert!(meta.icc.is_none());
+    }
+
+    /// A JPEG of `pieces` after the start of the image: the
+    /// segments and fill bytes the walk tests below lay out.
+    fn jpeg_of(pieces: &[&[u8]]) -> Vec<u8> {
+        let mut src = vec![0xFF, 0xD8];
+        pieces.iter().for_each(|piece| src.extend_from_slice(piece));
+        src
+    }
+
+    /// `n` fill bytes: any number of 0xFF may precede a
+    /// marker (T.81 B.1.1.2).
+    fn fill(n: usize) -> Vec<u8> {
+        vec![0xFF; n]
+    }
+
+    /// The APP2 segment that carries chunk `seq` of `count`
+    /// of an ICC profile.
+    fn icc_chunk(seq: u8, count: u8, chunk: &[u8]) -> Vec<u8> {
+        jpeg_segment(0xE2, &[ICC_JPEG_HEADER, &[seq, count], chunk].concat()).unwrap()
+    }
+
+    fn exif_segment(tiff: &[u8]) -> Vec<u8> {
+        jpeg_segment(0xE1, &[EXIF_JPEG_HEADER, tiff].concat()).unwrap()
+    }
+
+    fn xmp_segment(packet: &[u8]) -> Vec<u8> {
+        jpeg_segment(0xE1, &[XMP_JPEG_HEADER, packet].concat()).unwrap()
+    }
+
+    /// TIFF data whose one IFD holds the orientation `value`,
+    /// complete with its next-IFD field, so the orientation
+    /// read takes it.
+    fn oriented_tiff(value: u16, little: bool) -> Vec<u8> {
+        [tiff_with_orientation(value, little), vec![0; 4]].concat()
+    }
+
+    /// `tiff` as a preserved EXIF carries it.
+    fn sanitized(tiff: &[u8]) -> Vec<u8> {
+        let mut tiff = tiff.to_vec();
+        sanitize_preserved_exif(&mut tiff);
+        tiff
+    }
+
+    /// A first scan header (one component), a few bytes of
+    /// coded data, and the end of the image.
+    const SCAN_AND_END: &[u8] = &[
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x12, 0x34, 0xFF, 0x00, 0x56,
+        0xFF, 0xD9,
+    ];
+
+    #[test]
+    fn an_icc_profile_behind_fill_bytes_is_read() {
+        // Issue #855: the walk read `FF FF` as a marker and
+        // the next two bytes as its length, and lost its place
+        // (on a small file, that length ran past the data), so
+        // a profile behind fill bytes was not read and the
+        // source rendered unconverted.
+        let icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+        let (first, second) = icc.split_at(icc.len() / 2);
+        let jfif = jpeg_segment(0xE0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0").unwrap();
+        for n in [1, 2, 7, 65_536] {
+            let src = jpeg_of(&[
+                &jfif,
+                &fill(n),
+                &icc_chunk(1, 2, first),
+                &fill(n),
+                &icc_chunk(2, 2, second),
+                SCAN_AND_END,
+            ]);
+            assert_eq!(
+                extract_source_meta(&src, false).icc.as_deref(),
+                Some(&icc[..]),
+                "{n} fill bytes"
+            );
+        }
+        // A photograph padded ahead of its profile yields the
+        // profile it yields unpadded.
+        let file = include_bytes!("../tests/functional/corpus/icc.jpg");
+        let want = extract_source_meta(file, false).icc;
+        assert!(want.is_some());
+        let app2 = file
+            .windows(ICC_JPEG_HEADER.len())
+            .position(|w| w == ICC_JPEG_HEADER)
+            .unwrap()
+            - 4;
+        for n in [1, 5] {
+            let padded = [&file[..app2], &fill(n), &file[app2..]].concat();
+            assert_eq!(extract_source_meta(&padded, false).icc, want, "{n}");
+        }
+    }
+
+    #[test]
+    fn exif_and_xmp_behind_fill_bytes_are_kept() {
+        // Issue #855: under preserve, the EXIF, XMP and
+        // Photoshop segments behind fill bytes were dropped,
+        // though the orientation was read from that EXIF.
+        let tiff = oriented_tiff(6, false);
+        let photoshop = iptc_photoshop();
+        let src = jpeg_of(&[
+            &fill(1),
+            &exif_segment(&tiff),
+            &fill(3),
+            &xmp_segment(b"<x:xmpmeta/>"),
+            &fill(2),
+            &jpeg_segment(0xED, &photoshop).unwrap(),
+            SCAN_AND_END,
+        ]);
+        assert_eq!(crate::engine::exif_orientation(&src), Some(6));
+        let meta = extract_source_meta(&src, true);
+        assert_eq!(meta.exif_tiff, Some(sanitized(&tiff)));
+        assert_eq!(meta.xmp.as_deref(), Some(&b"<x:xmpmeta/>"[..]));
+        assert_eq!(meta.photoshop, Some(photoshop));
+        // Under strip none of them is read.
+        assert_eq!(extract_source_meta(&src, false), SourceMeta::default());
+    }
+
+    #[test]
+    fn a_file_padded_ahead_of_every_marker_is_read_to_its_first_scan() {
+        // Fill bytes ahead of each segment, the first scan
+        // header included: the walk reads every segment ahead
+        // of the scan and stops at it, so an EXIF segment's
+        // bytes inside the coded data are not read.
+        let icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+        let tiff = oriented_tiff(8, true);
+        let jfif = jpeg_segment(0xE0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0").unwrap();
+        let quant = jpeg_segment(0xDB, &[0; 65]).unwrap();
+        let frame = jpeg_segment(0xC0, &[8, 0, 16, 0, 16, 1, 1, 0x11, 0]).unwrap();
+        for n in [1, 4] {
+            let src = jpeg_of(&[
+                &fill(n),
+                &jfif,
+                &fill(n),
+                &exif_segment(&tiff),
+                &fill(n),
+                &icc_chunk(1, 1, &icc),
+                &fill(n),
+                &quant,
+                &fill(n),
+                &frame,
+                &fill(n),
+                &SCAN_AND_END[..10],
+                &exif_segment(&oriented_tiff(3, false)),
+                &xmp_segment(b"<x:xmpmeta/>"),
+                &SCAN_AND_END[10..],
+            ]);
+            let meta = extract_source_meta(&src, true);
+            assert_eq!(meta.icc.as_deref(), Some(&icc[..]), "{n}");
+            assert_eq!(meta.exif_tiff, Some(sanitized(&tiff)), "{n}");
+            assert!(meta.xmp.is_none(), "{n}: the XMP sits in the coded data");
+        }
+    }
+
+    #[test]
+    fn a_file_of_fill_bytes_yields_nothing() {
+        // Nothing but fill bytes after the start of the image:
+        // the walk runs out with the data and reads nothing.
+        for n in (0..=6).chain([65_537]) {
+            let src = jpeg_of(&[&fill(n)]);
+            assert_eq!(
+                extract_source_meta(&src, true),
+                SourceMeta::default(),
+                "{n}"
+            );
+        }
+    }
+
+    #[test]
+    fn fill_bytes_at_the_end_of_the_data_keep_what_came_ahead() {
+        // A file cut short inside a run of fill bytes, or one
+        // to three bytes into the marker after it: the
+        // segments ahead of the run are kept, the one cut
+        // short is not read.
+        let icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+        let tiff = oriented_tiff(6, true);
+        let xmp = xmp_segment(b"<x:xmpmeta/>");
+        let ahead = [icc_chunk(1, 1, &icc), exif_segment(&tiff)].concat();
+        for n in 1..=5 {
+            for cut in 0..=3 {
+                let src = jpeg_of(&[&ahead, &fill(n), &xmp[1..1 + cut]]);
+                let meta = extract_source_meta(&src, true);
+                assert_eq!(meta.icc.as_deref(), Some(&icc[..]), "{n} {cut}");
+                assert_eq!(meta.exif_tiff, Some(sanitized(&tiff)), "{n} {cut}");
+                assert!(meta.xmp.is_none(), "{n} {cut}");
+            }
+            // The whole XMP segment but its last byte.
+            let src = jpeg_of(&[&ahead, &fill(n), &xmp[1..xmp.len() - 1]]);
+            let meta = extract_source_meta(&src, true);
+            assert_eq!(meta.icc.as_deref(), Some(&icc[..]), "{n}");
+            assert!(meta.xmp.is_none(), "{n}");
+        }
     }
 
     /// A zlib stream of `len` zero bytes: about a
