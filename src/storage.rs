@@ -1174,7 +1174,8 @@ struct CachedReads {
     /// hold at most `permits` workers. When none is free, the
     /// hit takes a slot, as a miss does.
     running: AtomicUsize,
-    /// Half the runtime's workers, at least one.
+    /// Half the runtime's workers, rounded up: one worker stays
+    /// free whenever the runtime has more than one.
     permits: usize,
     /// Test-only: opens made, whether they opened or not.
     #[cfg(test)]
@@ -1199,9 +1200,9 @@ impl Drop for CachedReadPermit<'_> {
 #[cfg(target_os = "linux")]
 impl Default for CachedReads {
     /// Off, with half the workers of the runtime this is made
-    /// on as permits; off a runtime, half the threads the
-    /// process may run on, the workers a runtime would have by
-    /// default.
+    /// on, rounded up, as permits; off a runtime, half the
+    /// threads the process may run on, the workers a runtime
+    /// would have by default.
     fn default() -> Self {
         let workers = tokio::runtime::Handle::try_current().map_or_else(
             |_| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
@@ -1211,7 +1212,7 @@ impl Default for CachedReads {
             on: AtomicBool::new(false),
             updates_atime: AtomicBool::new(false),
             running: AtomicUsize::new(0),
-            permits: (workers / 2).max(1),
+            permits: workers.div_ceil(2).max(1),
             #[cfg(test)]
             opens: AtomicUsize::new(0),
             #[cfg(test)]
@@ -1338,8 +1339,8 @@ impl CachedReads {
 /// return at once; starting it can sleep only when the device
 /// has stopped taking requests, and then the read holds its
 /// runtime worker until the device takes it. So each read
-/// holds one of `reads`' permits, which let half the
-/// runtime's workers at most be held that way. `None` for
+/// holds one of `reads`' permits, which let at most half the
+/// runtime's workers, rounded up, be held that way. `None` for
 /// anything else: no permit free, a part not cached, a file
 /// that is not regular or is too large, or any error, which
 /// `reads` learns from.

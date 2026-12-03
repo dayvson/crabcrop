@@ -365,12 +365,13 @@ async fn an_entry_the_page_cache_dropped_is_read_through_a_slot_with_the_same_by
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn a_page_cached_entry_is_read_through_a_slot_while_every_no_wait_permit_is_held() {
     // Issue #797: a read with no wait that misses starts the
     // kernel's read-ahead, which can sleep while the device
     // takes no requests, holding its worker. Each such read
-    // holds a permit, half the runtime's workers' worth: with
+    // holds a permit, half the runtime's workers' worth, rounded
+    // up, so 2 of 3 here and one worker stays free: with
     // every permit held, as by reads stuck that way, an entry
     // the page cache holds is read through a slot with the same
     // bytes, and no read with no wait is tried.
@@ -389,7 +390,7 @@ async fn a_page_cached_entry_is_read_through_a_slot_while_every_no_wait_permit_i
     assert_eq!(status, DISK_HIT);
     writes_settle(&state).await;
     let permits = store.hold_cached_read_permits();
-    assert_eq!(permits.len(), 2, "permits for 4 workers");
+    assert_eq!(permits.len(), 2, "permits for 3 workers");
     let opens = store.cached_read_opens();
     let held = DiskSlotsHeld::hold(&store, 32).await;
     assert!(
