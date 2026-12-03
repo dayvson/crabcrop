@@ -878,11 +878,11 @@ pub struct Loader {
     max_bytes: u64,
     policy: SourcePolicy,
     sources: SourceConfig,
-    /// The client for every fetch the policy pins, built on
-    /// the first (see [`Loader::pinned_client`]). Behind an
-    /// Arc so loader clones share it, connection pool and TLS
-    /// configuration included.
-    pinned: std::sync::Arc<std::sync::OnceLock<Client>>,
+    /// The client for the fetches the policy pins, and the
+    /// hosts it has served (see [`Loader::pinned_client`]).
+    /// Behind an Arc so loader clones share it, connection pool
+    /// and TLS configuration included.
+    pinned: std::sync::Arc<std::sync::Mutex<PinnedClient>>,
     /// The source buffer budget (issue #403) the server's
     /// misses charge their loads against: see
     /// [`Loader::load_media_charged`]. Unlimited until the
@@ -1376,6 +1376,37 @@ impl reqwest::dns::Resolve for PinResolver {
     }
 }
 
+/// The most hosts one pinned client serves before a fresh one
+/// replaces it (issue #798). Its pool keeps an idle connection
+/// to each host it served for up to 90 seconds, so this bounds
+/// the idle connections the pinned fetches hold open, as the
+/// 64 clients kept per (host, address) pair did before (issue
+/// #369); a replaced client's idle connections close with it.
+const MAX_PINNED_HOSTS: usize = 64;
+
+/// The pinned client and the hosts it has served (see
+/// [`Loader::pinned_client`]).
+#[derive(Debug, Default)]
+struct PinnedClient {
+    client: Option<Client>,
+    hosts: std::collections::HashSet<String>,
+}
+
+impl PinnedClient {
+    /// The client for a fetch of `host`, if it has served
+    /// `host` or has room for one more host.
+    fn serve(&mut self, host: &str) -> Option<Client> {
+        let client = self.client.as_ref()?;
+        if !self.hosts.contains(host) {
+            if self.hosts.len() >= MAX_PINNED_HOSTS {
+                return None;
+            }
+            self.hosts.insert(host.to_owned());
+        }
+        Some(client.clone())
+    }
+}
+
 /// A hostname resolution the policy has already validated:
 /// the connection must go to one of these addresses (L-3).
 #[derive(Debug, Clone)]
@@ -1561,7 +1592,7 @@ impl Loader {
             max_bytes,
             policy: SourcePolicy::default(),
             sources: SourceConfig::default(),
-            pinned: std::sync::Arc::new(std::sync::OnceLock::new()),
+            pinned: std::sync::Arc::default(),
             source_budget: SourceBudget::unlimited(),
             read_ahead_pool: read_ahead_pool(tokio::sync::Semaphore::MAX_PERMITS, max_bytes),
             lookups,
@@ -1883,8 +1914,8 @@ impl Loader {
         loop {
             check_hop_scheme(&parsed, hops)?;
             let pin = self.check_policy(&parsed, &origin).await?;
-            let client = match pin {
-                Some(_) => self.pinned_client()?,
+            let client = match &pin {
+                Some(pin) => self.pinned_client(&pin.host)?,
                 None => self.client.clone(),
             };
             let request = client
@@ -2413,36 +2444,47 @@ impl Loader {
         Ok(LoadBody::Full(body))
     }
 
-    /// The client for every fetch the policy pins (audit L-3),
-    /// built on the first. Its resolver, [`PinResolver`],
-    /// answers the fetch's host with the address the fetch's
-    /// own check validated and nothing else, so every
-    /// connection it opens goes to an address the check
-    /// validated for that host. TLS still authenticates the
-    /// host name. Proxies are disabled: a proxied request
-    /// resolves at the proxy, so pinning through one would be
-    /// meaningless.
+    /// The client for a fetch of `host` the policy pins (audit
+    /// L-3). Its resolver, [`PinResolver`], answers the fetch's
+    /// host with the address the fetch's own check validated
+    /// and nothing else, so every connection it opens goes to
+    /// an address the check validated for that host. TLS still
+    /// authenticates the host name. Proxies are disabled: a
+    /// proxied request resolves at the proxy, so pinning through
+    /// one would be meaningless.
     ///
-    /// One client serves every pin (issue #798). Its pool keeps
-    /// connections by scheme and host, so a fetch reuses an idle
-    /// connection to its own host, opened to an address an
-    /// earlier check validated for it, whatever address its own
-    /// lookup answered first. A client per (host, address) pair
-    /// (issue #369), capped at 64 and cleared when full, opened
-    /// a new connection on nearly every fetch of a host whose
-    /// lookups rotate through more addresses than that.
-    fn pinned_client(&self) -> Result<Client, LoadError> {
-        if let Some(client) = self.pinned.get() {
-            return Ok(client.clone());
+    /// One client serves the pins of up to [`MAX_PINNED_HOSTS`]
+    /// hosts (issue #798), and a fresh one replaces it when
+    /// another host comes. Its pool keeps connections by scheme
+    /// and host, so a fetch reuses an idle connection to its own
+    /// host, opened to an address an earlier check validated for
+    /// it, whatever address its own lookup answered first. A
+    /// client per (host, address) pair (issue #369), capped at
+    /// 64 and cleared when full, opened a new connection on
+    /// nearly every fetch of a host whose lookups rotate through
+    /// more addresses than that.
+    fn pinned_client(&self, host: &str) -> Result<Client, LoadError> {
+        if let Some(client) = self.pinned.lock().unwrap().serve(host) {
+            return Ok(client);
         }
-        let client = Client::builder()
+        // Built outside the lock, as it reads the TLS roots.
+        let fresh = Client::builder()
             .timeout(self.timeout)
             .redirect(redirect::Policy::none())
             .no_proxy()
             .dns_resolver(PinResolver)
             .build()
             .map_err(|e| LoadError::Network(e.to_string()))?;
-        Ok(self.pinned.get_or_init(|| client).clone())
+        let mut pinned = self.pinned.lock().unwrap();
+        // Another fetch may have put in a fresh one meanwhile.
+        if let Some(client) = pinned.serve(host) {
+            return Ok(client);
+        }
+        *pinned = PinnedClient {
+            client: Some(fresh.clone()),
+            hosts: std::collections::HashSet::from([host.to_owned()]),
+        };
+        Ok(fresh)
     }
 
     /// Run the source policy against `url`. No connection has been
@@ -3138,7 +3180,7 @@ mod tests {
             host: "pinned.invalid".to_string(),
             addr: std::net::SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port),
         };
-        let client = loader.pinned_client().unwrap();
+        let client = loader.pinned_client("pinned.invalid").unwrap();
         let send = client
             .get(format!("http://pinned.invalid:{port}/img.jpg"))
             .send();
@@ -3169,7 +3211,7 @@ mod tests {
             }
         });
         let loader = Loader::with_defaults().unwrap();
-        let client = loader.pinned_client().unwrap();
+        let client = loader.pinned_client("localhost").unwrap();
         let url = format!("http://localhost:{port}/img.jpg");
         let validated = PinnedResolution {
             host: "localhost".to_string(),
@@ -3279,6 +3321,79 @@ mod tests {
             opened.iter().all(|&(_, connections)| connections <= 2),
             "(addresses, connections) for 400 fetches: {opened:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pinned_fetches_of_many_hosts_keep_idle_connections_to_at_most_64() {
+        // Issue #798: the pinned client's pool keeps an idle
+        // connection to every host it served for 90 seconds. One
+        // client for every host held 200 open after fetches of
+        // 200 names, where the 64 per-pair clients it replaced
+        // held at most 64; a client serves 64 hosts at most now,
+        // and closes its connections when a fresh one replaces it.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = open.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let counted = counted.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                        while let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                            head.drain(..end + 4);
+                            let answer = b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\n\r\n\xff\xd8\xff\xd9";
+                            if socket.write_all(answer).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    counted.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
+        });
+        let loader = Loader::new(DEFAULT_MAX_BYTES, Duration::from_secs(5))
+            .unwrap()
+            .with_policy(SourcePolicy::new(vec![], true))
+            .with_host_lookup(
+                |_| Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+                4,
+                Duration::from_secs(1),
+            )
+            .with_loopback_public();
+        for i in 0..200 {
+            let body = loader.load(&format!("http://h{i}.test:{port}/a.jpg")).await;
+            assert_eq!(body, Ok(b"\xff\xd8\xff\xd9".to_vec()), "host {i}");
+        }
+        // A replaced client's connections close on tasks of their
+        // own.
+        let open_now = || open.load(std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..100 {
+            if open_now() <= MAX_PINNED_HOSTS {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            open_now() <= MAX_PINNED_HOSTS,
+            "{} connections open",
+            open_now()
+        );
+        // A host the current client serves still reuses its own.
+        let before = open_now();
+        let body = loader.load(&format!("http://h199.test:{port}/a.jpg")).await;
+        assert_eq!(body, Ok(b"\xff\xd8\xff\xd9".to_vec()));
+        assert_eq!(open_now(), before, "a served host opened a connection");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3445,7 +3560,10 @@ mod tests {
         });
         assert_eq!(host, Some(format!("pinned.test:{port}")), "{head}");
         assert_eq!(*asked.lock().unwrap(), ["pinned.test"]);
-        assert!(loader.pinned.get().is_some(), "the fetch was not pinned");
+        assert!(
+            loader.pinned.lock().unwrap().hosts.contains("pinned.test"),
+            "the fetch was not pinned"
+        );
     }
 
     #[test]
