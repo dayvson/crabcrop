@@ -36,12 +36,12 @@
 //!
 //! The server opens the store with [`DiskStore::start`] (issue
 //! #708): the directory check and the boot scan, which reads
-//! and verifies every entry file, run on a thread of their
-//! own, so a slow or hung disk does not keep the server from
-//! listening. Until the scan ends, an entry it has not indexed
-//! is a miss, writes land and evict as always, and the purges
-//! sent meanwhile are applied to the files it indexes (see
-//! [`ScanState`]).
+//! every entry file's header (issue #803), run on a thread of
+//! their own, so a slow or hung disk does not keep the server
+//! from listening. Until the scan ends, an entry it has not
+//! indexed is a miss, writes land and evict as always, and the
+//! purges sent meanwhile are applied to the files it indexes
+//! (see [`ScanState`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
@@ -595,8 +595,8 @@ struct ScanState {
 /// uniform numbers, and each picks one bit. The filter never
 /// misses a stem it holds. Once it holds many, it can also
 /// claim one it does not: the boot scan then deletes that key's
-/// file instead of indexing it, or leaves a file that does not
-/// verify for the next boot to delete. Either costs a render at
+/// file instead of indexing it, or leaves a file that cannot be
+/// an entry for the next boot to delete. Either costs a render at
 /// most, never a stale copy. A million stems make about one in
 /// 500 of the others look held; ten thousand, about one in 30
 /// billion.
@@ -920,7 +920,8 @@ pub enum ScanPhase {
     /// room for the probe file (issue #777): the scan then reads
     /// the entry files and deletes the oldest until it has.
     Checking,
-    /// Reading the entry files. Writes land meanwhile.
+    /// Reading the entry files' headers. Writes land
+    /// meanwhile.
     Scanning,
     /// What the scan found is indexed.
     Done,
@@ -943,10 +944,10 @@ pub struct ScanReport {
     pub entries: usize,
     /// What those entries are charged against the budget.
     pub bytes: usize,
-    /// The entry files it deleted: ones that do not verify,
-    /// cannot be entries, or no longer fit the budget, stale
-    /// copies of keys written since the boot, and the oldest on a
-    /// volume that had no room for the probe file (issue #777).
+    /// The entry files it deleted: ones that cannot be entries
+    /// or no longer fit the budget, stale copies of keys written
+    /// since the boot, and the oldest on a volume that had no
+    /// room for the probe file (issue #777).
     pub deleted: u64,
     /// The entry files it could not delete. Each also counts
     /// in the tier's errors and in
@@ -1130,6 +1131,54 @@ fn read_open_capped(mut file: std::fs::File, len: u64, cap: usize) -> Option<Vec
         return None;
     }
     Some(data)
+}
+
+/// How much of each entry file the boot scan reads (issue
+/// #803): the header of every entry but one with a very long
+/// key or a great many cache groups, which the scan then reads
+/// whole. The shared tier's purge walk reads as much of each
+/// object.
+const SCAN_HEAD_BYTES: usize = 16 * 1024;
+
+/// The boot scan's read of the head of the open `file`, which
+/// was `len` bytes long when it was opened (issue #803): up to
+/// [`SCAN_HEAD_BYTES`] of it as it now stands, and whether that
+/// is all of it, the read having found its end. Capped like
+/// [`read_open_capped`]: a file already past `cap` is refused
+/// unread, and so is one read past it.
+fn read_open_head(file: &mut std::fs::File, len: u64, cap: usize) -> Option<(Vec<u8>, bool)> {
+    use std::io::Read;
+    if len > cap as u64 {
+        return None;
+    }
+    let limit = SCAN_HEAD_BYTES.min(cap.saturating_add(1));
+    let mut head = Vec::new();
+    head.try_reserve_exact((len as usize).min(limit)).ok()?;
+    file.by_ref()
+        .take(limit as u64)
+        .read_to_end(&mut head)
+        .ok()?;
+    if head.len() > cap {
+        return None;
+    }
+    let whole = head.len() < limit;
+    Some((head, whole))
+}
+
+/// The rest of the open `file`, after the head
+/// [`read_open_head`] read into `data`, for a header that did
+/// not parse from that: `data` then holds the whole file, read
+/// as [`read_open_capped`] reads it, its buffer sized for the
+/// file's length once and the read refused past `cap`.
+fn read_open_rest(mut file: std::fs::File, data: &mut Vec<u8>, len: u64, cap: usize) -> Option<()> {
+    use std::io::Read;
+    data.try_reserve_exact((len as usize).saturating_sub(data.len()))
+        .ok()?;
+    file.by_ref()
+        .take(cap.saturating_add(1).saturating_sub(data.len()) as u64)
+        .read_to_end(data)
+        .ok()?;
+    (data.len() <= cap).then_some(())
 }
 
 /// The largest entry [`DiskStore::get_cached`] reads (issue
@@ -1439,7 +1488,8 @@ fn not_regular() -> std::io::Error {
 
 /// What the boot scan read at an entry path (issue #708).
 enum ScanRead {
-    /// An entry that verifies under the store's key.
+    /// An entry, by its header: its MAC is checked at its
+    /// first read (issue #803).
     Entry {
         key: String,
         groups: Vec<String>,
@@ -1497,8 +1547,9 @@ impl DiskStore {
     /// Open (creating if needed) the store rooted at `dir`,
     /// indexing whatever entries a previous run left behind
     /// before it returns. `entry_key` is the cache entry MAC
-    /// key (see [`crate::url::entry_key`]): files that fail
-    /// verification under it are deleted on sight at scan. The
+    /// key (see [`crate::url::entry_key`]): a file that fails
+    /// verification under it is indexed by its header, never
+    /// served, and deleted at its first read (issue #803). The
     /// server starts its store with [`DiskStore::start`]
     /// instead, which does this on a thread of its own.
     pub fn open(dir: &Path, max_bytes: usize, entry_key: Vec<u8>) -> Result<Self, String> {
@@ -2384,52 +2435,73 @@ impl DiskStore {
         Some((unlink, entries, total))
     }
 
-    /// Read the file at an entry path for the boot scan, with
-    /// the read hook a lookup runs. The read is capped like any
-    /// other entry read: the header parse validates against the
-    /// whole file, so the file has to be in memory, but never
-    /// more than `cap`. The MAC is verified: a file planted in
-    /// the directory is dropped at scan, not indexed. A file
-    /// that is gone by the time it is opened is not deleted
-    /// (issue #708): a write may have renamed one into place
-    /// since.
+    /// Read the header of the file at an entry path for the boot
+    /// scan, with the read hook a lookup runs (issue #803): its
+    /// first [`SCAN_HEAD_BYTES`], parsed against the file's
+    /// length, so the scan's time follows the number of files,
+    /// not their bytes. A header that does not parse from them,
+    /// as one longer than that does, is read whole, capped like
+    /// any other entry read at `cap`, as the shared tier's purge
+    /// walk does. The MAC is not checked here: it covers the
+    /// payload, and every serving read checks it, so an entry
+    /// that does not verify, one planted in the directory or
+    /// written under an earlier secret, is indexed, never
+    /// served, and deleted at its first read (see
+    /// [`DiskStore::get_with_id`]). A file that is gone by the
+    /// time it is opened is not deleted (issue #708): a write
+    /// may have renamed one into place since.
     fn read_scanned(&self, path: &Path, cap: usize) -> ScanRead {
-        let (file, meta) = match open_regular(path) {
+        let (mut file, meta) = match open_regular(path) {
             Ok(opened) => opened,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ScanRead::Gone,
             Err(_) => return ScanRead::Bad("it cannot be opened as a regular file"),
         };
-        let data = read_open_capped(file, meta.len(), cap);
+        let len = meta.len();
+        let head = read_open_head(&mut file, len, cap);
         if self.held(OpKind::Read, path).is_err() {
             return ScanRead::Bad("it cannot be read");
         }
-        let Some(data) = data else {
+        let Some((mut data, whole)) = head else {
             return ScanRead::Bad("it cannot be read whole within the budget");
         };
-        let Some(header) = parse_header_bytes(&data, data.len()) else {
+        // The file's length: what the read found when it reached
+        // the end, else what it was when it was opened, or more
+        // if it has grown past that since.
+        let total = if whole {
+            data.len()
+        } else {
+            (len as usize).max(data.len())
+        };
+        let parsed = match parse_header_bytes(&data, total) {
+            Some(header) => Some((header, total)),
+            None if !whole => {
+                if read_open_rest(file, &mut data, len, cap).is_none() {
+                    return ScanRead::Bad("it cannot be read whole within the budget");
+                }
+                parse_header_bytes(&data, data.len()).map(|header| (header, data.len()))
+            }
+            None => None,
+        };
+        let Some((header, file_bytes)) = parsed else {
             return ScanRead::Bad("it is not an entry this build reads");
         };
-        if !verify_entry_mac(&self.entry_key, &data[header.covered_start..], &header.mac) {
-            return ScanRead::Bad("it does not verify under this server's secret");
-        }
         ScanRead::Entry {
             key: header.key,
             groups: header.groups,
             written: header.written,
-            file_bytes: data.len(),
+            file_bytes,
             mtime: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
         }
     }
 
     /// Delete the file at `path`, an entry path whose key the
-    /// boot scan does not know (issue #708): one that does not
-    /// verify, or that cannot be an entry, for the reason
-    /// `why`. While it goes, a write of a key with its stem
-    /// writes nothing, so the deletion cannot remove a file the
-    /// write renamed into place. A file at the stem of a key a
-    /// write was begun for may be that write's, so it stays: a
-    /// landed write replaced it, and otherwise the next boot
-    /// deletes it.
+    /// boot scan does not know (issue #708): one that cannot
+    /// be an entry, for the reason `why`. While it goes, a
+    /// write of a key with its stem writes nothing, so the
+    /// deletion cannot remove a file the write renamed into
+    /// place. A file at the stem of a key a write was begun for
+    /// may be that write's, so it stays: a landed write
+    /// replaced it, and otherwise the next boot deletes it.
     fn unlink_unknown(&self, stem: &str, path: &Path, why: &str) {
         {
             let mut inner = self.inner.lock().unwrap();
@@ -2655,7 +2727,10 @@ impl DiskStore {
     /// record was removed or replaced while it ran is a miss
     /// (issue #572): its bytes may be a purged copy's. A
     /// corrupt or vanished file is a miss and is cleaned up,
-    /// never served. Recency is left alone: only a hit that
+    /// never served, and so is one that does not verify,
+    /// which the boot scan indexes by its header alone (issue
+    /// #803): its record goes with its charge, and its file
+    /// is deleted. Recency is left alone: only a hit that
     /// serves counts as a use (see [`DiskStore::learn_hit`]).
     pub fn get_with_id(&self, key: &str) -> Option<(CachedImage, u64)> {
         if self.max_bytes == 0 {
@@ -4487,11 +4562,12 @@ pub(crate) struct HeaderProbe {
 /// entry in memory it is `data.len()`; for a header prefix
 /// read on its own (the shared tier's purge walk) it is the
 /// object's real length, and `data` then holds only the
-/// header bytes, which is all this function touches. The
-/// MAC is parsed but not verified here: verification needs
-/// the whole entry, payload included, and happens in
-/// [`parse_entry`] and [`DiskStore::read_scanned`], the serving
-/// path and the boot scan.
+/// header bytes, which is all this function touches; the
+/// disk tier's boot scan reads such a prefix too (see
+/// [`DiskStore::read_scanned`]). The MAC is parsed but not
+/// verified here: verification needs the whole entry,
+/// payload included, and happens in [`parse_entry`], on
+/// every serving read.
 fn parse_header_bytes(data: &[u8], total_len: usize) -> Option<EntryHeader> {
     let mut pos = 0;
     // (carries an ETag line, carries a stamp line)
@@ -6976,8 +7052,10 @@ mod tests {
         let other = crate::url::entry_key(b"a different secret entirely");
         assert_eq!(parse_entry(&good, &other), None);
         // End to end through the store: a file tampered on
-        // disk after indexing is a miss and is cleaned up,
-        // and a file planted before boot never indexes.
+        // disk after indexing is a miss and is cleaned up, and
+        // so is a file planted before boot, which the boot scan
+        // indexes by its header (issue #803) and the first read
+        // deletes.
         let dir = temp_dir("tampered");
         let store = DiskStore::open(&dir, 1_000_000, key.clone()).unwrap();
         store.put("k", &image(b"payload"));
@@ -6994,7 +7072,9 @@ mod tests {
         forged[last] ^= 0xFF;
         std::fs::write(&planted, &forged).unwrap();
         let store = DiskStore::open(&dir, 1_000_000, key).unwrap();
-        assert_eq!(store.stats().0, 0, "the planted file never indexed");
+        assert_eq!(store.stats().0, 1, "the planted file indexed by its header");
+        assert_eq!(store.get("planted"), None);
+        assert_eq!(store.stats(), (0, 0));
         assert!(!planted.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9678,5 +9758,344 @@ mod tests {
         }
         assert_eq!(steps, 4 * 20 * 300);
         assert!(evictions > 1_000, "{evictions} evictions");
+    }
+
+    /// Replace the file at `path` with `data`, keeping the
+    /// modification time that orders it among the entries a
+    /// previous run left.
+    fn rewrite_in_place(path: &Path, data: &[u8]) {
+        let when = std::fs::metadata(path).unwrap().modified().unwrap();
+        std::fs::write(path, data).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
+
+    /// Flip the last payload byte of the entry file at `path`:
+    /// the header stays right, the MAC no longer verifies.
+    fn forge_payload(path: &Path) {
+        let mut data = std::fs::read(path).unwrap();
+        let last = data.len() - 1;
+        data[last] ^= 0xFF;
+        rewrite_in_place(path, &data);
+    }
+
+    #[test]
+    fn an_entry_that_does_not_verify_is_indexed_by_its_header_and_deleted_at_its_first_read() {
+        // Issue #803: the boot scan reads each entry's header,
+        // not the whole file, so it no longer checks the MAC,
+        // which covers the payload. An entry that does not
+        // verify, forged (the right header over other bytes) or
+        // written under an earlier secret, is indexed and
+        // charged like any other until its first read, which
+        // checks the MAC as every read does: a miss, whose
+        // record goes with its charge and whose file is deleted.
+        let dir = temp_dir("unverified");
+        let payload = [7u8; 300];
+        let keys: Vec<String> = ["forged", "stale", "good"].map(String::from).to_vec();
+        left_by_a_previous_run(&dir, &keys, &payload);
+        let file = |key: &str| dir.join(format!("{}.bin", key_stem(key)));
+        forge_payload(&file("forged"));
+        let earlier = crate::url::entry_key(b"an earlier storage secret");
+        rewrite_in_place(
+            &file("stale"),
+            &serialize_entry("stale", &image(&payload), &earlier),
+        );
+        let charges: Vec<usize> = keys
+            .iter()
+            .map(|key| {
+                charge_in(
+                    &dir,
+                    key,
+                    std::fs::metadata(file(key)).unwrap().len() as usize,
+                )
+            })
+            .collect();
+        let store = DiskStore::open(&dir, 1_000_000, test_entry_key()).unwrap();
+        let report = store.scan_report();
+        assert_eq!((report.files, report.entries, report.deleted), (3, 3, 0));
+        assert_eq!(store.stats(), (3, charges.iter().sum()));
+        assert_eq!(lru_order(&store), keys);
+        assert!(block_bytes_add_up(&store));
+        // A read with no wait finds that it does not verify and
+        // leaves it to a read through a slot, as for any corrupt
+        // entry.
+        assert!(matches!(store.get_cached("forged"), CachedRead::Wait));
+        assert!(store.contains("forged"));
+        // That read is a miss and cleans up.
+        assert_eq!(store.get("forged"), None);
+        assert!(!file("forged").exists());
+        assert_eq!(store.stats(), (2, charges[1] + charges[2]));
+        assert!(block_bytes_add_up(&store));
+        assert_eq!(store.get("stale"), None);
+        assert!(!file("stale").exists());
+        assert_eq!(store.stats(), (1, charges[2]));
+        assert!(block_bytes_add_up(&store));
+        assert_eq!(store.get("good").unwrap().bytes.as_ref(), &payload);
+        // A write of the key lands again and serves.
+        store.put("forged", &image(b"fresh"));
+        assert_eq!(store.get("forged").unwrap().bytes.as_ref(), b"fresh");
+        assert_eq!(lru_order(&store), ["good", "forged"]);
+        assert_eq!((store.errors(), store.unlinks_failed()), (0, 0));
+        assert_eq!(store.queued(), (0, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_entry_that_does_not_verify_is_evicted_in_its_turn_and_a_rewrite_drops_it() {
+        // Issue #803: until its first read, an entry the boot
+        // scan indexed by its header is charged against the
+        // budget like any other, so a write evicts it in its
+        // turn and deletes its file. A group learned for one
+        // queues a rewrite, which reads it, finds that it does
+        // not verify and drops it. Throughout, the total is the
+        // sum of the charges indexed.
+        let dir = temp_dir("unverified-evicted");
+        let payload = [7u8; 300];
+        let keys: Vec<String> = (0..3).map(|i| format!("old/{i}")).collect();
+        left_by_a_previous_run(&dir, &keys, &payload);
+        let file = |key: &str| dir.join(format!("{}.bin", key_stem(key)));
+        forge_payload(&file(&keys[0]));
+        forge_payload(&file(&keys[1]));
+        let len = std::fs::metadata(file(&keys[2])).unwrap().len() as usize;
+        let one = charge_in(&dir, &keys[0], len);
+        let store = DiskStore::open(&dir, 3 * one + one / 2, test_entry_key()).unwrap();
+        assert_eq!(lru_order(&store), keys);
+        store.put("new/0", &image(&payload));
+        assert_eq!(lru_order(&store), [&keys[1], &keys[2], "new/0"]);
+        assert!(!file(&keys[0]).exists());
+        assert!(block_bytes_add_up(&store));
+        assert!(matches!(
+            store.learn_groups(&keys[1], &groups(&["g"]), Bucket::Unknown),
+            Learned::Indexed { grew: true, .. }
+        ));
+        assert_eq!(store.queued(), (1, 0));
+        store.drain_now();
+        assert_eq!(lru_order(&store), [&keys[2], "new/0"]);
+        assert!(!file(&keys[1]).exists());
+        assert!(block_bytes_add_up(&store));
+        assert_eq!(store.queued(), (0, 0));
+        assert_eq!(store.stats().1, 2 * one);
+        assert_eq!((store.errors(), store.unlinks_failed()), (0, 0));
+        assert_eq!(store.get(&keys[2]).unwrap().bytes.as_ref(), &payload);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bytes this thread's reads have returned so far, as
+    /// Linux counts them.
+    #[cfg(target_os = "linux")]
+    fn thread_bytes_read() -> u64 {
+        std::fs::read_to_string("/proc/thread-self/io")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("rchar: "))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_boot_scan_reads_the_head_of_each_entry_file_not_the_whole_file() {
+        // Issue #803: the scan read each entry whole to check
+        // its MAC, so its time grew with the tier's bytes. It
+        // reads at most `SCAN_HEAD_BYTES` of each now, counted
+        // here as the bytes this thread's reads returned: the
+        // scan of `DiskStore::open` runs on the calling thread.
+        let dir = temp_dir("scan-head");
+        let keys: Vec<String> = (0..4).map(|i| format!("large/{i}")).collect();
+        let payload = vec![7u8; 192 * 1024];
+        left_by_a_previous_run(&dir, &keys, &payload);
+        let before = thread_bytes_read();
+        let store = DiskStore::open(&dir, 4_000_000, test_entry_key()).unwrap();
+        let read = thread_bytes_read() - before;
+        assert_eq!(store.scan_report().entries, 4);
+        // The first count's own read of /proc counts too.
+        assert!(
+            read <= (keys.len() * SCAN_HEAD_BYTES + 4096) as u64,
+            "the scan read {read} bytes of {} entries of {} bytes",
+            keys.len(),
+            payload.len()
+        );
+        for key in &keys {
+            assert_eq!(store.get(key).unwrap().bytes.as_ref(), &payload[..]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_scans_head_and_rest_read_a_file_as_a_capped_read_does() {
+        // Issue #803: the head the boot scan reads, with the rest
+        // when it reads on, is the file as a capped read takes
+        // it, up to the cap and no further, and the head says it
+        // holds the whole file only when it does.
+        let dir = temp_dir("read-head");
+        let path = dir.join("entry.bin");
+        let head = SCAN_HEAD_BYTES;
+        let bytes: Vec<u8> = (0..3 * head).map(|n| (n % 251) as u8).collect();
+        let sizes = [
+            0,
+            1,
+            99,
+            100,
+            101,
+            head - 1,
+            head,
+            head + 1,
+            2 * head,
+            3 * head,
+        ];
+        for cap in [100, head - 1, head, head + 1, 2 * head, usize::MAX] {
+            for len in sizes {
+                std::fs::write(&path, &bytes[..len]).unwrap();
+                let (mut file, meta) = open_regular(&path).unwrap();
+                let read =
+                    read_open_head(&mut file, meta.len(), cap).and_then(|(mut data, whole)| {
+                        assert!(
+                            !whole || data.len() == len,
+                            "{len} bytes under a cap of {cap}"
+                        );
+                        assert!(data.len() <= head, "{len} bytes under a cap of {cap}");
+                        if !whole {
+                            read_open_rest(file, &mut data, meta.len(), cap)?;
+                        }
+                        Some(data)
+                    });
+                assert_eq!(
+                    read,
+                    read_capped(&path, cap),
+                    "{len} bytes under a cap of {cap}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_boot_scan_indexes_exactly_the_files_a_whole_read_parses() {
+        // Issue #803: the scan reads a file's first
+        // `SCAN_HEAD_BYTES`, parses its header against the file's
+        // length, and reads the whole file only when that does
+        // not parse, as for a header longer than the head. It
+        // indexes a file exactly when the whole file parses as
+        // an entry of its name's key, as the scan that read every
+        // file whole did (every file here that parses verifies
+        // too), and deletes the rest: entries with a header
+        // longer than the head, entries with a short header and
+        // a payload past it, and small ones, each whole, cut at
+        // and around the head's end and its header's, with a
+        // byte added, and with a payload length one off, and an
+        // empty file.
+        let key = test_entry_key();
+        let many: Vec<String> = (0..700)
+            .map(|i| format!("group-{i:04}-of-a-long-list"))
+            .collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let shapes: [(&str, Vec<u8>, &[&str]); 3] = [
+            ("long", vec![3u8; 4096], &many),
+            ("big", vec![5u8; 64 * 1024], &[]),
+            ("small", vec![9u8; 100], &["hero"]),
+        ];
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for (shape, payload, groups) in &shapes {
+            let whole = |n: usize| {
+                let name = format!("{shape}/{n}");
+                let data = serialize_entry(&name, &grouped_image(payload, groups), &key);
+                (name, data)
+            };
+            // Where to cut an entry `len` bytes long whose header
+            // takes `header` of them.
+            let cuts: [fn(usize, usize) -> usize; 10] = [
+                |_, _| 0,
+                |_, _| 1,
+                |_, _| 10,
+                |_, header| header - 1,
+                |_, header| header,
+                |_, header| header + 1,
+                |_, _| SCAN_HEAD_BYTES - 1,
+                |_, _| SCAN_HEAD_BYTES,
+                |_, _| SCAN_HEAD_BYTES + 1,
+                |len, _| len - 1,
+            ];
+            files.push(whole(files.len()));
+            for cut in cuts {
+                let (name, data) = whole(files.len());
+                let at = cut(data.len(), data.len() - payload.len());
+                if at < data.len() {
+                    files.push((name, data[..at].to_vec()));
+                }
+            }
+            let (name, mut data) = whole(files.len());
+            data.push(0);
+            files.push((name, data));
+            for off_by in [-1i64, 1] {
+                let name = format!("{shape}/{}", files.len());
+                let tail = [format!("{name}\n").as_bytes(), payload].concat();
+                let length = (payload.len() as i64 + off_by).to_string();
+                files.push((
+                    name.clone(),
+                    crafted_entry("0", &name.len().to_string(), &length, &tail),
+                ));
+            }
+            let name = format!("{shape}/{}", files.len());
+            let tail = [format!("{name}\n").as_bytes(), payload].concat();
+            let length = payload.len().to_string();
+            files.push((
+                name.clone(),
+                crafted_entry("0", &name.len().to_string(), &length, &tail),
+            ));
+        }
+        let long = &files.iter().find(|(name, _)| name == "long/0").unwrap().1;
+        assert!(
+            long.len() - 4096 > SCAN_HEAD_BYTES,
+            "the long header fits the head"
+        );
+        let dir = temp_dir("scan-edges");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, data) in &files {
+            std::fs::write(dir.join(format!("{}.bin", key_stem(name))), data).unwrap();
+        }
+        let parses = |name: &str, data: &[u8]| {
+            parse_header_bytes(data, data.len()).is_some_and(|header| header.key == name)
+                && parse_entry(data, &key).is_some()
+        };
+        let expected: Vec<&str> = files
+            .iter()
+            .filter(|(name, data)| parses(name, data))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(expected.len(), 3 * 2, "{expected:?}");
+        let store = DiskStore::open(&dir, 16_000_000, key.clone()).unwrap();
+        let report = store.scan_report();
+        assert_eq!(
+            (
+                report.files,
+                report.entries,
+                report.deleted,
+                report.skipped()
+            ),
+            (
+                files.len() as u64,
+                expected.len(),
+                (files.len() - expected.len()) as u64,
+                0
+            )
+        );
+        for (name, data) in &files {
+            let kept = expected.contains(&name.as_str());
+            assert_eq!(store.contains(name), kept, "{name}: {} bytes", data.len());
+            assert_eq!(store.file_for(&key_stem(name)).exists(), kept, "{name}");
+            if kept {
+                assert_eq!(
+                    store.get(name).unwrap(),
+                    parse_entry(data, &key).unwrap().1,
+                    "{name}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

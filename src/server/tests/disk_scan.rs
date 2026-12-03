@@ -220,3 +220,108 @@ async fn a_tombstone_read_while_the_boot_scan_runs_keeps_the_copy_it_covers_from
     assert_eq!(header(&resp, "cache-status"), "crabcrop; fwd=uri-miss");
     assert_eq!(hits.load(Ordering::SeqCst), seeded + 1);
 }
+
+/// A response's status, headers (but `date` and `x-request-id`,
+/// which differ per response) and body.
+async fn answered(resp: reqwest::Response) -> (StatusCode, Vec<(String, String)>, Vec<u8>) {
+    let status = resp.status();
+    let mut headers: Vec<(String, String)> = resp
+        .headers()
+        .iter()
+        .filter(|(name, _)| *name != "date" && *name != "x-request-id")
+        .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_string()))
+        .collect();
+    headers.sort();
+    (status, headers, resp.bytes().await.unwrap().to_vec())
+}
+
+/// Render a key into a disk tier at a scratch directory named
+/// `tag`, rewrite its entry file with `forge` as the next boot
+/// finds it, and boot again over the directory (issue #803).
+/// The boot scan, which reads the header alone, indexes the
+/// entry; its first lookup checks the MAC, which fails, and
+/// answers as a miss would, rendering from the source: the same
+/// status, headers and bytes as the first render, never the
+/// file's. The file is deleted and the render's copy takes its
+/// place, which the next lookup serves.
+async fn the_first_read_of_an_entry_that_does_not_verify_answers_as_a_miss(
+    tag: &str,
+    forge: impl Fn(&[u8]) -> Vec<u8>,
+) {
+    let dir = crate::test_support::scratch_dir(tag);
+    let (src, hits) = spawn_counting_server(200, "image/png", test_png()).await;
+    let remainder = format!("30x20/{src}");
+    let (rendered, key) = {
+        let state = Arc::new(disk_only_state(&dir, 16 * 1024 * 1024));
+        let base = serve_state(&state).await;
+        let resp = get_within(&base, &remainder, "a seeding render").await;
+        assert_eq!(header(&resp, "cache-status"), "crabcrop; fwd=uri-miss");
+        let rendered = answered(resp).await;
+        assert_eq!(rendered.0, StatusCode::OK);
+        let keys = state.store.as_ref().unwrap().keys();
+        assert_eq!(keys.len(), 1, "{keys:?}");
+        (rendered, keys[0].clone())
+    };
+    let file = dir.join(format!("{}.bin", crate::storage::key_stem(&key)));
+    let forged = forge(&std::fs::read(&file).unwrap());
+    let entry_key = crate::url::entry_key(b"disk-key-test");
+    assert!(crate::storage::parse_entry(&forged, &entry_key).is_none());
+    std::fs::write(&file, &forged).unwrap();
+    let seeded = hits.load(Ordering::SeqCst);
+    let state = Arc::new(disk_only_state(&dir, 16 * 1024 * 1024));
+    let store = state.store.clone().unwrap();
+    let report = store.scan_report();
+    assert_eq!((report.entries, report.deleted), (1, 0), "{report:?}");
+    assert!(store.contains(&key), "the boot scan indexes the entry");
+    let base = serve_state(&state).await;
+    let resp = get_within(&base, &remainder, "the entry's first lookup").await;
+    assert_eq!(header(&resp, "cache-status"), "crabcrop; fwd=uri-miss");
+    assert_eq!(answered(resp).await, rendered);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        seeded + 1,
+        "rendered from the source"
+    );
+    let (_, image) = crate::storage::parse_entry(&std::fs::read(&file).unwrap(), &entry_key)
+        .expect("the render's copy replaced the file");
+    assert_eq!(image.bytes.as_ref(), rendered.2.as_slice());
+    let resp = get_within(&base, &remainder, "the next lookup").await;
+    assert_eq!(header(&resp, "cache-status"), "crabcrop; hit");
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), rendered.2.as_slice());
+    assert_eq!(hits.load(Ordering::SeqCst), seeded + 1);
+}
+
+#[tokio::test]
+async fn a_forged_entry_the_boot_scan_indexes_is_never_served_and_its_first_read_answers_as_a_miss()
+{
+    // The right header over payload bytes that are not the ones
+    // its MAC covers.
+    the_first_read_of_an_entry_that_does_not_verify_answers_as_a_miss("srv-scan-forged", |entry| {
+        let mut forged = entry.to_vec();
+        let last = forged.len() - 1;
+        forged[last] ^= 0xFF;
+        forged
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_entry_written_under_another_secret_is_never_served_and_its_first_read_answers_as_a_miss()
+ {
+    // The same entry, authenticated under the key of a secret
+    // the server no longer has, as after a rotation.
+    the_first_read_of_an_entry_that_does_not_verify_answers_as_a_miss(
+        "srv-scan-other-secret",
+        |entry| {
+            let (key, image) =
+                crate::storage::parse_entry(entry, &crate::url::entry_key(b"disk-key-test"))
+                    .unwrap();
+            crate::storage::serialize_entry(
+                &key,
+                &image,
+                &crate::url::entry_key(b"an earlier disk secret"),
+            )
+        },
+    )
+    .await;
+}
