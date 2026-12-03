@@ -45,7 +45,7 @@ pub use decode::{
 };
 pub(in crate::engine) use decode::{
     check_jxl_dimensions, decode_source_image, detect_format, ensure_jxl_decoder, is_heic, is_jxl,
-    jpeg_coefficient_bytes, zune_jpeg_options,
+    is_rgb_jpeg, jpeg_coefficient_bytes, zune_jpeg_options,
 };
 mod resize;
 #[cfg(test)]
@@ -269,18 +269,24 @@ struct SniffedSource<'b> {
 enum Decoded {
     /// The still image the operation chain runs on (an
     /// animated source's first frame when the output is a
-    /// still format), with the source metadata. The third
-    /// field is set for a JPEG decoded at reduced scale
-    /// (issue #653): the image the frame is a reduction of,
-    /// whose size is the source's wherever one is reported
-    /// or resolved against. The last is the EXIF orientation
-    /// that turns a frame decoded at full size upright, still
-    /// to apply (issue #805; see [`Engine::still_chain`]).
+    /// still format), with the source metadata (boxed, so
+    /// the variant stays small). The third field is set for a
+    /// JPEG decoded at reduced scale (issue #653): the image
+    /// the frame is a reduction of, whose size is the source's
+    /// wherever one is reported or resolved against. The
+    /// fourth is the EXIF orientation that turns a frame
+    /// decoded at full size upright, still to apply (issue
+    /// #805; see [`Engine::still_chain`]). The last is set for
+    /// a frame left in its profile's space for the chain to
+    /// convert after its first resample (issue #813): the
+    /// index of the operation the conversion follows (see
+    /// [`chain::convert_after`]).
     Still(
         DynamicImage,
-        crate::color::SourceMeta,
+        Box<crate::color::SourceMeta>,
         Option<jpeg_scaled::Reduced>,
         Option<u32>,
+        Option<usize>,
     ),
     /// An animated source the animated or video path
     /// rendered whole: the request's result.
@@ -478,10 +484,10 @@ impl Engine {
         let keep_profile = directives.keep_profile
             && matches!(resolved_output, ImageFormat::Jpeg | ImageFormat::Png);
         Self::preflight(directives, &ctx, detected)?;
-        let (img, source_meta, reduced, orientation) =
+        let (img, source_meta, reduced, orientation, convert_after) =
             match Self::decode_source(&source, ops, &ctx, directives, keep_profile)? {
-                Decoded::Still(img, source_meta, reduced, orientation) => {
-                    (img, source_meta, reduced, orientation)
+                Decoded::Still(img, source_meta, reduced, orientation, convert_after) => {
+                    (img, *source_meta, reduced, orientation, convert_after)
                 }
                 Decoded::Rendered(processed) => return Ok(*processed),
             };
@@ -496,8 +502,9 @@ impl Engine {
         let img = narrow_for_eight_bit_output(img, resolved_output);
         let mut format = detected;
         ctx.check_deadline()?;
+        let srgb_after = convert_after.zip(source_meta.icc.as_deref());
         let (outcome, (source_width, source_height)) =
-            Self::still_chain(img, reduced, orientation, ops, &ctx, directives)?;
+            Self::still_chain(img, reduced, orientation, srgb_after, ops, &ctx, directives)?;
         let ApplyOutcome {
             img,
             encode_opts,
@@ -569,7 +576,10 @@ impl Engine {
 
     /// The operation chain of a still render, on the frame
     /// the decode stage handed on: what the chain made of it,
-    /// and the source size the render reports.
+    /// and the source size the render reports. `srgb_after`
+    /// is the conversion to sRGB the decode stage left to the
+    /// chain (issue #813): the operation it follows, and the
+    /// source's profile.
     ///
     /// A frame the JPEG decoder reduced (issue #653) stands for
     /// the image its header declares, `reduced`. That image's
@@ -590,11 +600,14 @@ impl Engine {
     /// from the frame turned upright here, as the decode stage
     /// turned it before. Either way the source size, the
     /// `no_upscale` cap and every size the chain works out are
-    /// the upright image's.
+    /// the upright image's, and the first operation hands on
+    /// the upright image, which is the image `srgb_after`
+    /// converts when it follows that operation.
     fn still_chain(
         img: DynamicImage,
         reduced: Option<jpeg_scaled::Reduced>,
         orientation: Option<u32>,
+        srgb_after: Option<(usize, &[u8])>,
         ops: &[Operation],
         ctx: &ProcessContext<'_>,
         directives: &crate::url::RequestDirectives,
@@ -624,6 +637,7 @@ impl Engine {
         let mut chain = ChainState::new(ops, cap, dpr, ctx, directives, None);
         chain.reduced = reduced;
         chain.unturned = unturned;
+        chain.srgb_after = srgb_after;
         Ok((chain.run(img, ops)?, source_size))
     }
 
@@ -945,11 +959,13 @@ impl Engine {
                 source_meta,
             );
         }
-        // Set when the decode hands on a reduced frame, and when
-        // it hands on a frame with its EXIF orientation still to
-        // apply (see [`Decoded::Still`]).
+        // Set when the decode hands on a reduced frame, when it
+        // hands on a frame with its EXIF orientation still to
+        // apply, and when it leaves the conversion to sRGB to
+        // the chain (see [`Decoded::Still`]).
         let mut reduced = None;
         let mut unturned = None;
+        let mut convert_after = None;
         let img = if let Some(screened) = &source.svg {
             // Rasterize at the size the request is heading for
             // (or the intrinsic size when it asks for none), so
@@ -1015,7 +1031,9 @@ impl Engine {
             // and the chain's first operation turns it or reads it
             // as it is (issue #805; see [`Engine::still_chain`]):
             // the color conversion below works pixel by pixel, so
-            // it makes the same pixels either way.
+            // it makes the same pixels either way, and one left
+            // to the chain runs on the upright image its first
+            // resample hands on.
             match orientation {
                 Some(orientation) if reduced.is_some() => {
                     img = apply_orientation(img, orientation);
@@ -1030,14 +1048,45 @@ impl Engine {
             // A profile the output will not carry (malformed,
             // or past the embed cap, issue #445) converts
             // anyway: untagged pixels would show wrong colors.
+            //
+            // Where the chain's first operation resamples the
+            // frame to fewer pixels, the conversion waits for
+            // that resample, which leaves it fewer pixels to
+            // convert (issue #813, see [`chain::convert_after`]).
+            // That is taken for an 8-bit RGB frame, decoded
+            // from three-component color, of a request that
+            // does not name `keep_profile`. Every other frame
+            // converts here, as it always did: a 16-bit frame,
+            // a frame with alpha, a gray one, a CMYK or YCCK
+            // JPEG's, and any frame whose first operation is
+            // not such a resample.
             if let Some(icc) = &source_meta.icc
                 && !(keep_profile && crate::color::icc_embeddable(icc))
             {
-                img = crate::color::convert_to_srgb(img, icc);
+                if !directives.keep_profile && matches!(img, DynamicImage::ImageRgb8(_)) {
+                    convert_after = chain::convert_after(
+                        ops,
+                        (img.width(), img.height()),
+                        unturned,
+                        reduced,
+                        dpr,
+                        directives.no_upscale,
+                    )
+                    .filter(|_| detected != ImageFormat::Jpeg || is_rgb_jpeg(bytes));
+                }
+                if convert_after.is_none() {
+                    img = crate::color::convert_to_srgb(img, icc);
+                }
             }
             img
         };
-        Ok(Decoded::Still(img, source_meta, reduced, unturned))
+        Ok(Decoded::Still(
+            img,
+            Box::new(source_meta),
+            reduced,
+            unturned,
+            convert_after,
+        ))
     }
 
     /// Decode an animated GIF or WebP source frame by frame. An
@@ -1081,7 +1130,13 @@ impl Engine {
             }
         }
         let first = DynamicImage::ImageRgba8(frames.first.into_buffer());
-        Ok(Decoded::Still(first, source_meta, None, None))
+        Ok(Decoded::Still(
+            first,
+            Box::new(source_meta),
+            None,
+            None,
+            None,
+        ))
     }
 
     /// Resolve the quality directive against the final image
@@ -1562,6 +1617,11 @@ mod fidelity_tests;
 // layout the step allocates (issue #784).
 #[cfg(test)]
 mod output_bytes_tests;
+
+// The conversion to sRGB after the first resample, and where it
+// keeps its place before the chain (issue #813).
+#[cfg(test)]
+mod srgb_after_tests;
 
 #[cfg(test)]
 pub(crate) mod test_formats;

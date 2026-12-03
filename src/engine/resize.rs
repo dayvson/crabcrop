@@ -1432,7 +1432,7 @@ pub(in crate::engine) fn apply_fit_in_lent(
 /// `layout` at, checked against the output bounds, the bytes
 /// of a frame in that layout included; `None` when the box
 /// bounds neither axis, so the image passes as it is.
-fn fit_in_target(
+pub(in crate::engine) fn fit_in_target(
     size: &ImageSize,
     adaptive: bool,
     cap: Option<(u32, u32)>,
