@@ -1137,7 +1137,7 @@ fn shutdown_signal() -> impl std::future::Future<Output = ()> {
 /// whose backend is now zlib-rs: the image data of a
 /// `palette` PNG, the `iCCP` chunk of a `keep_profile` PNG
 /// and a compressed XMP `iTXt` chunk come out as other
-/// deflate streams that inflate to the same data, #846; and
+/// deflate streams that inflate to the same data, #852; and
 /// SVG sources drawn by resvg 0.50, which fits a pattern
 /// tile that lands at a fraction of a pixel to its rounded
 /// size, reads a `feDisplacementMap` map unpremultiplied,
@@ -1149,7 +1149,7 @@ fn shutdown_signal() -> impl std::future::Future<Output = ()> {
 /// measures filter primitive subregions in
 /// `objectBoundingBox` units against the element, and draws
 /// a `textPath` whose `path` attribute holds its path, so
-/// renders of an SVG that uses any of these change, #846).
+/// renders of an SVG that uses any of these change, #852).
 const RENDERING_VERSION: u32 = 10;
 
 /// Fingerprint the configuration that shapes rendered
