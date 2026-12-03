@@ -361,17 +361,47 @@ fn a_blurred_pad_whose_resample_frame_passes_the_byte_limit_is_refused() {
 
 /// A `width` x `height` image in `layout` whose channels vary
 /// across it, so a resample and a blur of it move every value.
+/// Its samples come from plain float arithmetic, which rounds
+/// alike on every target. The gray layouts take their gray from
+/// the blue channel, (u + v) / 2, rather than from the image
+/// crate's luma conversion: that conversion fuses its
+/// multiply-adds where the target has a fused multiply-add
+/// (aarch64, and x86 built with FMA), so a gray sample could
+/// round one way on the CI's Linux runners and another on its
+/// macOS ones.
 fn gradient(layout: image::ColorType, width: u32, height: u32) -> DynamicImage {
-    let rgba = image::Rgba32FImage::from_fn(width, height, |x, y| {
+    let at = |x: u32, y: u32| {
         let (u, v) = (x as f32 / width as f32, y as f32 / height as f32);
-        image::Rgba([u, v, (u + v) / 2.0, 1.0 - u * v / 2.0])
-    });
-    let rgba = DynamicImage::ImageRgba32F(rgba);
+        [u, v, (u + v) / 2.0, 1.0 - u * v / 2.0]
+    };
+    let to8 = |s: f32| (s * 255.0).round() as u8;
+    let to16 = |s: f32| (s * 65535.0).round() as u16;
+    let rgba = DynamicImage::ImageRgba32F(image::Rgba32FImage::from_fn(width, height, |x, y| {
+        image::Rgba(at(x, y))
+    }));
     match layout {
-        image::ColorType::L8 => DynamicImage::ImageLuma8(rgba.to_luma8()),
-        image::ColorType::La8 => DynamicImage::ImageLumaA8(rgba.to_luma_alpha8()),
-        image::ColorType::L16 => DynamicImage::ImageLuma16(rgba.to_luma16()),
-        image::ColorType::La16 => DynamicImage::ImageLumaA16(rgba.to_luma_alpha16()),
+        image::ColorType::L8 => {
+            DynamicImage::ImageLuma8(image::GrayImage::from_fn(width, height, |x, y| {
+                image::Luma([to8(at(x, y)[2])])
+            }))
+        }
+        image::ColorType::La8 => {
+            DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_fn(width, height, |x, y| {
+                let [_, _, gray, alpha] = at(x, y);
+                image::LumaA([to8(gray), to8(alpha)])
+            }))
+        }
+        image::ColorType::L16 => {
+            DynamicImage::ImageLuma16(image::ImageBuffer::from_fn(width, height, |x, y| {
+                image::Luma([to16(at(x, y)[2])])
+            }))
+        }
+        image::ColorType::La16 => {
+            DynamicImage::ImageLumaA16(image::ImageBuffer::from_fn(width, height, |x, y| {
+                let [_, _, gray, alpha] = at(x, y);
+                image::LumaA([to16(gray), to16(alpha)])
+            }))
+        }
         image::ColorType::Rgb16 => DynamicImage::ImageRgb16(rgba.to_rgb16()),
         image::ColorType::Rgba16 => DynamicImage::ImageRgba16(rgba.to_rgba16()),
         image::ColorType::Rgb32F => DynamicImage::ImageRgb32F(rgba.to_rgb32f()),
@@ -386,38 +416,41 @@ fn a_blurred_pad_of_a_gray_or_deep_image_within_the_limit_renders_as_it_did() {
     // allocated and changes no pixel: blurred pads of gray,
     // 16-bit and float images within the budget render the
     // bytes they rendered before it, pinned here as SHA-256 of
-    // the RGBA8 canvas, a wide and a tall canvas for each.
+    // the RGBA8 canvas, a wide and a tall canvas for each. The
+    // check only reads sizes, so main renders these same bytes.
+    // The images are built alike on every target (see
+    // [`gradient`]).
     use sha2::Digest;
     let cases = [
         (
             image::ColorType::L8,
             "pad:200x100:blur",
-            "c957cca2a1f0919ab895bb69d82df87f774b76c4ffa6f597152df2d1377ae396",
+            "c8b8955c0ed079a26f784de747ce0f19d1e4e01f7598256bf66f75106bec27fa",
         ),
         (
             image::ColorType::L8,
             "pad:60x120:blur",
-            "7d1662e71cd0b81d820344504d3fde685e46f42c5b03078177ee9a96b4320bea",
+            "0a1a933974a95f29200f51fed023a50c14de056e33e43e0c59a9534b0771e8c5",
         ),
         (
             image::ColorType::La8,
             "pad:200x100:blur",
-            "01aaa8fdaaef678e34958894eb611ea64c1c00dc8c5ed950fc1f8921bee90954",
+            "3883a825d49c65bd8c93a8a329a22b3084056be420eb3b4a45bf4ec95292663f",
         ),
         (
             image::ColorType::L16,
             "pad:200x100:blur",
-            "2b782633adb003b4df3d063334aa78b6b2c3c93a40262afab034c8725386abf9",
+            "ae954894c591c0e1bc5385697a4bf54a2f5c9cb1a0bb240a88811cb122c2def5",
         ),
         (
             image::ColorType::L16,
             "pad:60x120:blur",
-            "368698ef23abe344f4397d110e7867aa385b4213594ecda69884f8e420ce587c",
+            "42c9a926e0d2c11443ea7230eba7389a3668ac0f80c58a9bccf416c7f7e34ce5",
         ),
         (
             image::ColorType::La16,
             "pad:200x100:blur",
-            "fc2f5a088cb8b07fe2bb6f561f010ecdb80a0a78ca40168f7166eae87ec04112",
+            "cab894da5ee9995404258a63bf0666cb54cc9be9135cb7bbe00b721640a7cb5a",
         ),
         (
             image::ColorType::Rgb16,
