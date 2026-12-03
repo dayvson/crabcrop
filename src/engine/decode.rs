@@ -310,6 +310,26 @@ fn decode_jpeg_direct(mut decoder: ZuneJpeg<'_>) -> Option<DynamicImage> {
     Some(DynamicImage::ImageRgb8(buf))
 }
 
+/// Whether a JPEG codes three-component color, YCbCr or RGB,
+/// as zune-jpeg reads its header: the files
+/// [`decode_jpeg_direct`] decodes. A grayscale, CMYK or YCCK
+/// file is not, and neither is a header zune-jpeg refuses. A
+/// CMYK or YCCK file decodes to RGB through the decoder's own
+/// conversion, so its frame is RGB too; the conversion to sRGB
+/// keeps its place for such a frame (issue #813).
+pub(in crate::engine) fn is_rgb_jpeg(bytes: &[u8]) -> bool {
+    use zune_core::colorspace::ColorSpace;
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(
+        zune_core::bytestream::ZCursor::new(bytes),
+        zune_jpeg_options(),
+    );
+    decoder.decode_headers().is_ok()
+        && matches!(
+            decoder.input_colorspace(),
+            Some(ColorSpace::YCbCr | ColorSpace::RGB)
+        )
+}
+
 /// The options [`decode_jpeg_direct`] decodes under. The
 /// scaled decode reads a file's header with the same ones
 /// ([`jpeg_scaled`]), so the size and the colour space it

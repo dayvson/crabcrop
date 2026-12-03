@@ -1,6 +1,7 @@
 //! The operation chain (issue #741): `ChainState` and its
 //! steps (crops, resizes, filters and the AI steps), the
-//! crop+resize fusion plan, the outcome a chain hands back,
+//! crop+resize fusion plan, where the conversion to sRGB waits
+//! for the first resample, the outcome a chain hands back,
 //! and the AI upscale and the region check its filter steps
 //! call.
 //!
@@ -22,7 +23,7 @@ use super::overlay::{blend_overlay_keeping, overlay_watermark};
 use super::resize::{
     SizeCap, SourceWindow, apply_fit_in, apply_fit_in_lent, apply_fit_in_unturned, apply_pad,
     apply_pad_unturned, apply_size, apply_size_cropped, apply_size_lent, apply_size_windowed,
-    cap_dimensions, resize_lanczos3, scale_px, upright,
+    cap_dimensions, fit_in_target, resize_lanczos3, resize_target, scale_px, upright,
 };
 use super::{
     EngineError, InpaintRecord, ObjectsCropRecord, ProcessContext, SegmentObject, SegmentRecord,
@@ -314,6 +315,96 @@ pub(in crate::engine) fn fusion_plan(ops: &[Operation]) -> Option<FusionPlan> {
     })
 }
 
+/// Where the chain converts an 8-bit RGB frame to sRGB when
+/// the conversion waits for the chain's first resample (issue
+/// #813): the index of the operation it follows, or `None` for
+/// a frame the decode stage converts before the chain, as it
+/// converted every frame before.
+///
+/// The conversion is a pass over every pixel of the frame, and
+/// a first operation that shrinks the frame leaves far fewer: a
+/// 12 MP photograph fitted into 1600x1600 keeps 1.9 MP. The two
+/// orders do not give the same pixels, since the resample then
+/// mixes neighboring pixels in the source's space rather than
+/// in sRGB, so the rule is narrow:
+///
+/// - The first operation resamples the frame, or a window it
+///   places by the frame's size alone: a resize, a `fit-in`, a
+///   crop to a fixed alignment (which resamples its window to
+///   the target), or a `crop-rect` the chain fuses with its
+///   resize ([`fusion_plan`]), after which resize the
+///   conversion then runs. A smart, face or object crop places
+///   its window by the pixels, and `pad` fills its canvas with
+///   an sRGB color, so they and every other operation get the
+///   frame in sRGB, as before.
+/// - It leaves fewer pixels than the frame holds. An upscale,
+///   or a size the frame already has, converts first.
+///
+/// The target is the one the operation itself will resolve, as
+/// [`jpeg_scaled::plan`] works it out: against the image a
+/// reduced frame stands for (`reduced`), with a pixel side
+/// scaled by `dpr`, and held to the source's size under
+/// `no_upscale`. The decode stage asks this only of an 8-bit
+/// RGB frame and a request that does not keep the profile (see
+/// `Engine::decode_source`).
+///
+/// Every size here is the upright image's, because every size
+/// the chain works out is. `stored` is the frame as the decode
+/// stage hands it on, and `unturned` the EXIF orientation it
+/// still has to apply: a frame decoded at full size reaches the
+/// chain as it is stored (issue #805), and the chain either
+/// turns it upright before its first operation or has that
+/// operation read it as stored, resolving the target against
+/// the upright dimensions, swapped from the stored ones for
+/// orientations 5 to 8, with the upright source size as the
+/// `no_upscale` cap. So `frame` below is the stored size turned
+/// upright: on the stored axes a `35x0` of a frame stored 40x30
+/// at orientation 6 would resolve to 35x26, a shrink, where the
+/// chain resolves 35x46 on the upright 30x40, an enlargement
+/// that converts first. The count the target is held to is the
+/// frame's, which a turn does not change. A reduced frame comes
+/// turned already (`unturned` is `None`), with `reduced` upright.
+/// Either way the chain's first resample hands on the upright
+/// image at the target, and the conversion runs on that.
+pub(in crate::engine) fn convert_after(
+    ops: &[Operation],
+    stored: (u32, u32),
+    unturned: Option<u32>,
+    reduced: Option<jpeg_scaled::Reduced>,
+    dpr: f32,
+    no_upscale: bool,
+) -> Option<usize> {
+    let frame = upright(stored, unturned.unwrap_or(1));
+    let source = reduced.map_or(frame, |reduced| reduced.full);
+    let cap = no_upscale.then_some(source);
+    let axes = cap.map(|(cw, ch)| SizeCap::Axes(cw, ch));
+    let (after, target) = match ops.first()? {
+        Operation::Size(size) => (0, resize_target(size, dpr, source, axes)),
+        Operation::FitIn { size, adaptive } => (
+            0,
+            fit_in_target(size, *adaptive, cap, dpr, frame, image::ColorType::Rgb8).ok()??,
+        ),
+        Operation::Crop { size, align } if jpeg_scaled::is_fixed_fill_align(align) => {
+            let (Dimension::Pixels(w), Dimension::Pixels(h)) = (size.width, size.height) else {
+                return None;
+            };
+            let (w, h) = (scale_px(w, dpr), scale_px(h, dpr));
+            (0, cap.map_or((w, h), |cap| cap_dimensions(w, h, cap)))
+        }
+        Operation::CropRect { .. } => {
+            let plan = fusion_plan(ops).filter(|plan| plan.crop_index == 0)?;
+            let Operation::Size(size) = &ops[plan.size_index] else {
+                return None;
+            };
+            let (_, _, w, h) = plan.window;
+            (plan.size_index, resize_target(size, dpr, (w, h), axes))
+        }
+        _ => return None,
+    };
+    let pixels = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+    (pixels(target) < pixels(frame)).then_some(after)
+}
+
 /// Apply the operations to one image, collecting the encoding
 /// directives along the way. Shared by the still pipeline and
 /// the animated paths (GIF and WebP), which run it once per
@@ -405,6 +496,12 @@ pub(in crate::engine) struct ChainState<'r, 'a> {
     /// one [`takes_unturned`] names, has read it (see
     /// [`Engine::still_chain`]).
     pub(in crate::engine) unturned: Option<u32>,
+    /// The conversion to sRGB the chain runs after one of its
+    /// operations (issue #813): that operation's index, and
+    /// the source's profile. Set by [`Engine::still_chain`]
+    /// when the decode stage left the frame in the profile's
+    /// space for it (see [`convert_after`]).
+    pub(in crate::engine) srgb_after: Option<(usize, &'r [u8])>,
 }
 
 /// What a class filter paints (see
@@ -452,6 +549,7 @@ impl<'r, 'a> ChainState<'r, 'a> {
             fused_window: None,
             reduced: None,
             unturned: None,
+            srgb_after: None,
         }
     }
 
@@ -464,6 +562,11 @@ impl<'r, 'a> ChainState<'r, 'a> {
     ) -> Result<ApplyOutcome, EngineError> {
         for (op_index, op) in ops.iter().enumerate() {
             img = self.step(img, op_index, op)?;
+            if let Some((after, icc)) = self.srgb_after
+                && after == op_index
+            {
+                img = crate::color::convert_to_srgb(img, icc);
+            }
         }
         let hinted = self.directives.dpr.is_none() && self.dpr > 1.0 && scales_with_dpr(ops);
         let outcome = self.finish(img)?;
