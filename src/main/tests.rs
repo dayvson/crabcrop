@@ -97,7 +97,7 @@ fn default_configuration_keeps_its_fingerprint() {
     );
     assert_eq!(
         (RENDERING_VERSION, fingerprint.as_str()),
-        (9, "299a5181207d5547")
+        (10, "82e30d03351d910d")
     );
 }
 

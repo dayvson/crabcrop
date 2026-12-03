@@ -1640,6 +1640,55 @@ mod tests {
         assert!(count_expanded(prepared.tree.root(), MAX_EXPANDED_NODES) < 2_000);
     }
 
+    /// The issue #443 chain with every level's filter set by a
+    /// style sheet that `open` starts, instead of an attribute.
+    fn styled_feimage_chain(open: &str, n: usize) -> String {
+        let mut body = String::from(open);
+        for i in 1..=n {
+            body.push_str(&format!("#r{i} {{ filter: url(#f{i}) }} "));
+        }
+        body.push_str("</style><defs><rect id=\"r0\" width=\"10\" height=\"10\"/>");
+        for i in 1..=n {
+            body.push_str(&format!("<filter id=\"f{i}\">"));
+            body.push_str(&format!("<feImage href=\"#r{}\"/>", i - 1).repeat(10));
+            body.push_str(&format!(
+                "</filter><rect id=\"r{i}\" width=\"10\" height=\"10\"/>"
+            ));
+        }
+        body.push_str(&format!(
+            "</defs><rect width=\"10\" height=\"10\" filter=\"url(#f{n})\"/>"
+        ));
+        svg_document(&body)
+    }
+
+    #[test]
+    fn the_bound_reads_every_style_sheet_usvg_applies() {
+        // usvg applies a `<style>` whose type is empty or
+        // `text/css` in any letter case, as well as one with no
+        // type: two levels of the chain draw a hundred rects
+        // through it. The bound reads the same sheets, so six
+        // levels are refused before usvg parses them.
+        for open in ["<style>", "<style type=\"\">", "<style type=\"TEXT/CSS\">"] {
+            let small = prepare(styled_feimage_chain(open, 2).as_bytes()).unwrap();
+            assert!(
+                count_expanded(small.tree.root(), MAX_EXPANDED_NODES) > 100,
+                "{open}"
+            );
+            let clean = sanitize(&styled_feimage_chain(open, 6)).unwrap();
+            let doc = roxmltree::Document::parse(&clean).unwrap();
+            match check_expansion(&doc, MAX_CONVERSION_DEPTH) {
+                Err(refusal) => assert!(refusal.contains("node limit"), "{open}: {refusal}"),
+                Ok(cost) => panic!("{open}: the bound accepted it: {cost:?}"),
+            }
+        }
+        // usvg also reads a sheet's text past a comment, which
+        // only a nested image still carries (the sanitizer
+        // drops the document's own comments).
+        let nested = styled_feimage_chain("<style><!-- a note -->", 6);
+        let err = nested_cost(&nested, MAX_CONVERSION_DEPTH).unwrap_err();
+        assert!(err.contains("node limit"), "{err}");
+    }
+
     #[test]
     fn feimage_multiplied_through_use_is_refused() {
         // Each level's feImage names a group of ten <use>

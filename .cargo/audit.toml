@@ -23,29 +23,10 @@
 # key, and docs/configuration.md recommends P-256 or Ed25519.
 #
 # rsa 0.10.0 fixes the advisory, but the tree cannot move to it yet:
-# c2pa 0.91.11, the newest c2pa, requires c2pa_raw_crypto ^0.3.0, and
+# c2pa 0.92.4, the newest c2pa, requires c2pa_raw_crypto ^0.3.0, and
 # c2pa_raw_crypto 0.3.0, its newest release, requires rsa ^0.9.10. The
 # crate cannot be dropped without dropping C2PA support. The ignore is
 # scoped to this one advisory, so any other finding still fails the
 # audit job. Revisit when c2pa_raw_crypto (or c2pa) accepts rsa 0.10.
-#
-# RUSTSEC-2026-0620 (crate: curve25519-dalek 4.1.3, AVX-512 backend
-# scalar multiplication): the AVX-512 backend can return a wrong result
-# for a scalar multiplication. The tree holds two copies of the crate,
-# both through c2pa. The 5.x copy (c2pa_raw_crypto -> ed25519-dalek 3)
-# is at 5.1.0, which fixes it. The 4.1.3 copy comes from ed25519-dalek
-# 2.2, a direct dependency of c2pa 0.91.11; c2pa 0.92 still requires
-# ed25519-dalek ^2.2, and no 4.x release carries the fix.
-#
-# The 4.1.3 copy is not affected as built here. In 4.0.0 to 4.1.3 the
-# AVX-512 backend is compiled only by a nightly compiler, and every
-# crabcrop build uses the stable release pinned in rust-toolchain.toml,
-# so 4.1.3 runs its serial or AVX2 backend, which the advisory names as
-# correct. A nightly build of crabcrop would be affected.
-#
-# The ignore names the advisory, not a version, so it would also hide a
-# 5.x copy older than 5.1.0: keep the 5.x copy at 5.1.0 or later. Drop
-# the ignore when c2pa moves to ed25519-dalek 3 (the 4.x copy leaves
-# the tree then).
 [advisories]
-ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0620"]
+ignore = ["RUSTSEC-2023-0071"]
