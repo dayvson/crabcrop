@@ -1141,8 +1141,7 @@ const CACHED_READ_MAX: usize = 64 * 1024;
 /// What [`DiskStore::get_cached`] found (issue #797).
 #[derive(Debug)]
 pub enum CachedRead {
-    /// The copy and its record id, read with no wait on the
-    /// disk.
+    /// The copy and its record id, read from the page cache.
     Hit(CachedImage, u64),
     /// No record, or one removed or replaced while the read
     /// ran: a miss, as [`DiskStore::get_with_id`] answers it.
@@ -1153,9 +1152,10 @@ pub enum CachedRead {
     Wait,
 }
 
-/// Whether [`DiskStore::get_cached`] reads (issue #797).
+/// Whether [`DiskStore::get_cached`] reads (issue #797), and
+/// how many of its reads may run at once.
 #[cfg(target_os = "linux")]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct CachedReads {
     /// The directory check found the volume local (see
     /// [`CachedReads::check`]), and no answer since has said
@@ -1163,6 +1163,50 @@ struct CachedReads {
     /// [`CachedReads::learn`]). Until then, and after, every
     /// hit takes a slot.
     on: AtomicBool,
+    /// Reads running now, each holding a permit: at most
+    /// `permits`. A read whose device has stopped taking
+    /// requests can stay in the kernel, holding its runtime
+    /// worker and its permit, so the reads stuck that way can
+    /// hold at most `permits` workers. When none is free, the
+    /// hit takes a slot, as a miss does.
+    running: AtomicUsize,
+    /// Half the runtime's workers, at least one.
+    permits: usize,
+    /// Test-only: opens made, whether they opened or not.
+    #[cfg(test)]
+    opens: AtomicUsize,
+}
+
+/// A permit of [`CachedReads`], given back when dropped.
+#[cfg(target_os = "linux")]
+pub(crate) struct CachedReadPermit<'a>(&'a AtomicUsize);
+
+#[cfg(target_os = "linux")]
+impl Drop for CachedReadPermit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Default for CachedReads {
+    /// Off, with half the workers of the runtime this is made
+    /// on as permits; off a runtime, half the threads the
+    /// process may run on, the workers a runtime would have by
+    /// default.
+    fn default() -> Self {
+        let workers = tokio::runtime::Handle::try_current().map_or_else(
+            |_| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+            |runtime| runtime.metrics().num_workers(),
+        );
+        Self {
+            on: AtomicBool::new(false),
+            running: AtomicUsize::new(0),
+            permits: (workers / 2).max(1),
+            #[cfg(test)]
+            opens: AtomicUsize::new(0),
+        }
+    }
 }
 
 /// The filesystems whose open and stat of a file the kernel
@@ -1185,6 +1229,48 @@ impl CachedReads {
         self.on.store(local, Ordering::Relaxed);
     }
 
+    /// A permit for one read, if one is free. Never waits.
+    fn permit(&self) -> Option<CachedReadPermit<'_>> {
+        let mut running = self.running.load(Ordering::Relaxed);
+        while running < self.permits {
+            match self.running.compare_exchange_weak(
+                running,
+                running + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(CachedReadPermit(&self.running)),
+                Err(now) => running = now,
+            }
+        }
+        None
+    }
+
+    /// Open the regular file at `path` with no I/O: `openat2`
+    /// with `RESOLVE_CACHED` opens it only when every component
+    /// of its path is in the kernel's lookup cache. The open
+    /// does not follow a symlink and does not wait for a FIFO's
+    /// writer, as [`open_regular`]'s does, and its reads do not
+    /// update the access time, which can wait on the
+    /// filesystem's journal.
+    fn open(&self, path: &Path) -> Option<std::fs::File> {
+        use rustix::fs::{Mode, OFlags, ResolveFlags};
+        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        #[cfg(test)]
+        self.opens.fetch_add(1, Ordering::Relaxed);
+        let opened = rustix::fs::openat2(
+            rustix::fs::CWD,
+            path,
+            flags | OFlags::NOATIME,
+            Mode::empty(),
+            ResolveFlags::CACHED,
+        );
+        opened
+            .map(std::fs::File::from)
+            .map_err(|e| self.learn(e))
+            .ok()
+    }
+
     /// Stop trying after an answer that says no read can skip
     /// the wait: no `openat2`, or no `RESOLVE_CACHED` (Linux
     /// before 5.12), no `RWF_NOWAIT` on this filesystem, no
@@ -1203,29 +1289,23 @@ impl CachedReads {
 
 /// Read the regular file at `path` whole, if it is at most
 /// `cap` bytes and the kernel has all of it at hand (issue
-/// #797): `openat2` with `RESOLVE_CACHED` opens it only when
-/// every component of its path is in the kernel's lookup
-/// cache, and `preadv2` with `RWF_NOWAIT` returns only what
-/// the page cache holds. Neither waits on the disk. `None`
-/// for anything else: a part not cached, a file that is not
-/// regular or is too large, or any error, which `reads`
-/// learns from. The open does not follow a symlink and does
-/// not wait for a FIFO's writer, as [`open_regular`]'s does,
-/// and it does not update the access time, which can wait on
-/// the filesystem's journal.
+/// #797): the open (see [`CachedReads::open`]) opens it only
+/// when its path is in the kernel's lookup cache, and
+/// `preadv2` with `RWF_NOWAIT` returns only what the page
+/// cache holds. A hit does no I/O. A part not in the page
+/// cache makes the read start the kernel's read-ahead and
+/// return at once; starting it can sleep only when the device
+/// has stopped taking requests, and then the read holds its
+/// runtime worker until the device takes it. So each read
+/// holds one of `reads`' permits, which let half the
+/// runtime's workers at most be held that way. `None` for
+/// anything else: no permit free, a part not cached, a file
+/// that is not regular or is too large, or any error, which
+/// `reads` learns from.
 #[cfg(target_os = "linux")]
 fn read_cached(path: &Path, cap: usize, reads: &CachedReads) -> Option<Vec<u8>> {
-    use rustix::fs::{Mode, OFlags, ResolveFlags};
-    let flags =
-        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::NOATIME | OFlags::CLOEXEC;
-    let opened = rustix::fs::openat2(
-        rustix::fs::CWD,
-        path,
-        flags,
-        Mode::empty(),
-        ResolveFlags::CACHED,
-    );
-    let file = std::fs::File::from(opened.map_err(|e| reads.learn(e)).ok()?);
+    let _permit = reads.permit()?;
+    let file = reads.open(path)?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > cap as u64 {
         return None;
@@ -2432,16 +2512,17 @@ impl DiskStore {
         Some(image)
     }
 
-    /// [`DiskStore::get_with_id`] with no wait on the disk, for
-    /// a request's own task (issue #797). On Linux, the copy is
+    /// [`DiskStore::get_with_id`] from the page cache, for a
+    /// request's own task (issue #797). On Linux, the copy is
     /// read when the kernel has all of it at hand, its path in
     /// the lookup cache and its bytes in the page cache, up to
-    /// 64 KiB (see [`read_cached`]), and its MAC is checked as
-    /// every read's is. Anything else is [`CachedRead::Wait`],
-    /// a corrupt copy included: the caller reads it through a
-    /// slot with [`DiskStore::get_with_id`], which cleans up as
-    /// before. Elsewhere every read that finds a record waits.
-    /// Recency is left alone, as there.
+    /// 64 KiB, and one of the reads' permits is free (see
+    /// [`read_cached`]), and its MAC is checked as every read's
+    /// is. Anything else is [`CachedRead::Wait`], a corrupt copy
+    /// included: the caller reads it through a slot with
+    /// [`DiskStore::get_with_id`], which cleans up as before.
+    /// Elsewhere every read that finds a record waits. Recency
+    /// is left alone, as there.
     pub fn get_cached(&self, key: &str) -> CachedRead {
         // A test that holds the disk's operations, or empties
         // the page cache, gets a read that waits.
@@ -2510,6 +2591,20 @@ impl DiskStore {
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn reads_with_no_wait(&self) -> bool {
         self.cached_reads.on.load(Ordering::Relaxed)
+    }
+
+    /// Test-only: take every permit of the reads with no wait,
+    /// as reads stuck in the kernel would hold them, until the
+    /// permits are dropped.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn hold_cached_read_permits(&self) -> Vec<CachedReadPermit<'_>> {
+        std::iter::from_fn(|| self.cached_reads.permit()).collect()
+    }
+
+    /// Test-only: the opens the reads with no wait have made.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn cached_read_opens(&self) -> usize {
+        self.cached_reads.opens.load(Ordering::Relaxed)
     }
 
     /// Read the copy indexed under `key`, with its record id.

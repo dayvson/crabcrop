@@ -641,9 +641,10 @@ pub(in crate::server) fn memory_hit(
 /// policy is fixed for the server's life.
 ///
 /// A disk copy the kernel holds whole, path and bytes, is
-/// read on the request's own task with no wait on the disk
-/// (issue #797, see [`crate::storage::DiskStore::get_cached`]).
-/// Any other is read on the blocking pool under a disk slot,
+/// read on the request's own task with no I/O, while one of
+/// the permits of those reads is free (issue #797, see
+/// [`crate::storage::DiskStore::get_cached`]). Any other is
+/// read on the blocking pool under a disk slot,
 /// waited for within `budget` (issue #572): a lookup that
 /// finds no disk slot, or whose read does not answer, before
 /// the budget runs out goes on to the shared tier, and its
@@ -670,9 +671,8 @@ pub(in crate::server) async fn lookup_tiers_within(
         && !budget.spent()
     {
         let read = match store.get_cached(cache_key) {
-            // Read with no wait on the disk (issue #797): served
-            // here, with no slot and no hand-off to the blocking
-            // pool.
+            // Read from the page cache (issue #797): served here,
+            // with no slot and no hand-off to the blocking pool.
             CachedRead::Hit(image, id) => {
                 cached_disk_hit(state, snapshot, cache_key, groups, image, id)
             }

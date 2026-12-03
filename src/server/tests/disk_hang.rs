@@ -364,6 +364,62 @@ async fn an_entry_the_page_cache_dropped_is_read_through_a_slot_with_the_same_by
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_cached_entry_is_read_through_a_slot_while_every_no_wait_permit_is_held() {
+    // Issue #797: a read with no wait that misses starts the
+    // kernel's read-ahead, which can sleep while the device
+    // takes no requests, holding its worker. Each such read
+    // holds a permit, half the runtime's workers' worth: with
+    // every permit held, as by reads stuck that way, an entry
+    // the page cache holds is read through a slot with the same
+    // bytes, and no read with no wait is tried.
+    let dir = crate::test_support::scratch_dir("srv-cached-permits");
+    let state = disk_reads_state(&dir);
+    let store = state.store.clone().unwrap();
+    let key = "40x24/example.com/i.png";
+    store.put(key, &tier_test_entry());
+    if !store.reads_with_no_wait() {
+        eprintln!("skipped: the scratch volume takes no reads with no wait");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let ms = std::time::Duration::from_millis;
+    let (cached, status) = disk_lookup(&state, key, ms(500)).await.unwrap();
+    assert_eq!(status, DISK_HIT);
+    writes_settle(&state).await;
+    let permits = store.hold_cached_read_permits();
+    assert_eq!(permits.len(), 2, "permits for 4 workers");
+    let opens = store.cached_read_opens();
+    let held = DiskSlotsHeld::hold(&store, 32).await;
+    assert!(
+        disk_lookup(&state, key, ms(300)).await.is_none(),
+        "the entry was read with no permit"
+    );
+    drop(held);
+    let (read, status) = disk_lookup(&state, key, ms(5000)).await.unwrap();
+    assert_eq!(status, DISK_HIT);
+    assert_eq!(read.bytes, cached.bytes);
+    assert_eq!(read.bytes, tier_test_entry().bytes);
+    assert_eq!(read.etag, cached.etag);
+    assert_eq!(
+        store.cached_read_opens(),
+        opens,
+        "a read with no wait was tried"
+    );
+    // Given back, the permits read the page cache again, with
+    // every slot held.
+    drop(permits);
+    let held = DiskSlotsHeld::hold(&store, 32).await;
+    let (read, _) = disk_lookup(&state, key, ms(500))
+        .await
+        .expect("the entry was not read once the permits were back");
+    assert_eq!(read.bytes, cached.bytes);
+    assert!(store.cached_read_opens() > opens);
+    drop(held);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn a_corrupt_entry_the_page_cache_holds_is_removed() {
     // Issue #797: a copy read with no wait that does not verify
