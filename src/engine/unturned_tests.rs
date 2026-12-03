@@ -237,7 +237,7 @@ fn png_with(img: &DynamicImage, orientation: u16) -> Vec<u8> {
 }
 
 /// A big-endian TIFF whose one IFD entry is the EXIF orientation.
-fn orientation_tiff(orientation: u16) -> Vec<u8> {
+pub(super) fn orientation_tiff(orientation: u16) -> Vec<u8> {
     let mut tiff = b"MM\0\x2a".to_vec();
     tiff.extend_from_slice(&8u32.to_be_bytes());
     tiff.extend_from_slice(&1u16.to_be_bytes());
