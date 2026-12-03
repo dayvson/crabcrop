@@ -3282,6 +3282,109 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pooled_connection_carries_a_fetch_only_for_its_host_and_after_its_check() {
+        // Issue #798, keeping audit L-3: a fetch may reuse an
+        // idle connection an earlier fetch of the same host
+        // opened to an address that fetch's check validated, but
+        // only once its own check has passed. A lookup of the
+        // name that now answers a non-public address, alone or
+        // with a public one, refuses the fetch before anything
+        // is sent, on the pooled connection or a new one. And the
+        // pool keeps connections by host: another name whose
+        // lookup answers the same address opens its own.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hosts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (counted, heard) = (accepted.clone(), hosts.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let heard = heard.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                        while let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let text = String::from_utf8_lossy(&head[..end]).to_ascii_lowercase();
+                            let host = text
+                                .lines()
+                                .find_map(|line| line.strip_prefix("host: "))
+                                .unwrap_or_default()
+                                .to_string();
+                            heard.lock().unwrap().push(host);
+                            head.drain(..end + 4);
+                            // Kept alive, unlike `ok_image_response`.
+                            let answer = b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\n\r\n\xff\xd8\xff\xd9";
+                            if socket.write_all(answer).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let public = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let private = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let answer = std::sync::Arc::new(std::sync::Mutex::new(vec![public]));
+        let answers = answer.clone();
+        let loader = Loader::new(DEFAULT_MAX_BYTES, Duration::from_secs(5))
+            .unwrap()
+            .with_policy(SourcePolicy::new(vec![], true))
+            .with_host_lookup(
+                move |host| match host {
+                    "origin.test" => Ok(answers.lock().unwrap().clone()),
+                    _ => Ok(vec![public]),
+                },
+                4,
+                Duration::from_secs(1),
+            )
+            .with_loopback_public();
+        let jpeg = Ok(b"\xff\xd8\xff\xd9".to_vec());
+        let origin = format!("http://origin.test:{port}/a.jpg");
+        assert_eq!(loader.load(&origin).await, jpeg);
+        // The connection goes back to the pool once its response
+        // is read, on a task of the client's.
+        sleep(Duration::from_millis(20)).await;
+        for refused in [vec![private], vec![public, private]] {
+            *answer.lock().unwrap() = refused.clone();
+            let load = loader.load(&origin).await;
+            assert!(
+                matches!(load, Err(LoadError::Network(_))),
+                "{refused:?}: {load:?}"
+            );
+        }
+        assert_eq!(hosts.lock().unwrap().len(), 1, "a refused fetch was sent");
+        let other = format!("http://other.test:{port}/b.jpg");
+        assert_eq!(loader.load(&other).await, jpeg);
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "another host's fetch took the pooled connection"
+        );
+        sleep(Duration::from_millis(20)).await;
+        *answer.lock().unwrap() = vec![public];
+        assert_eq!(loader.load(&origin).await, jpeg);
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let with_port = |host: &str| format!("{host}:{port}");
+        assert_eq!(
+            *hosts.lock().unwrap(),
+            [
+                with_port("origin.test"),
+                with_port("other.test"),
+                with_port("origin.test")
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_name_is_fetched_through_the_pin_the_policy_check_returned() {
         // The tests above build their pin by hand. Here the
         // private-address check makes it: the stand-in resolver
