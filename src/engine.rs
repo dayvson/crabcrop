@@ -53,8 +53,8 @@ pub(in crate::engine) use resize::{
     CONVOLVE_REFUSES, ChangingRows, PREMULTIPLIED, SourceWindow, UNTURNED_READS, apply_fit_in,
     apply_pad, apply_size, apply_size_windowed, fit_in_box, kernel_span, place_on, resize_lanczos3,
     resize_lanczos3_cropped, resize_lanczos3_cropped_owned, resize_lanczos3_cut,
-    resize_lanczos3_lent, resize_lanczos3_owned, resize_lanczos3_unturned, upright,
-    view_holds_no_more,
+    resize_lanczos3_lent, resize_lanczos3_owned, resize_lanczos3_unturned, unturned_holds_less,
+    upright, view_holds_no_more,
 };
 pub(in crate::engine) use resize::{SizeCap, resize_target, scale_px};
 pub(crate) use resize::{cap_dimensions, has_zero_side};

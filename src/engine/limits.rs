@@ -249,10 +249,11 @@ pub(in crate::engine) fn step_down_hint<T>(
 /// a factor the limits plainly refuse costs no decode. The
 /// walk starts from the size the chain works from: the
 /// header's, turned by the EXIF orientation where the chain
-/// turns the frame or reads it turned (issue #805). Where the header states no size, and for an SVG
-/// (whose intrinsic size takes a worker of its own) or a
-/// HEIC (whose decoder turns it by metadata of its own), the
-/// render starts at the hint and steps on its refusals alone.
+/// turns the frame or reads it turned (issue #805). Where the
+/// header states no size, and for an SVG (whose intrinsic
+/// size takes a worker of its own) or a HEIC (whose decoder
+/// turns it by metadata of its own), the render starts at the
+/// hint and steps on its refusals alone.
 fn hint_start(
     bytes: &[u8],
     ops: &[Operation],

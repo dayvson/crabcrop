@@ -916,8 +916,10 @@ fn resize_lanczos3_reduced(
 /// them (see [`resample_unturned`]), and only the result, at the
 /// target size, is turned. A 16-bit or float frame, whose passes
 /// the backend runs the other way round, a size that needs no
-/// resample, and a backend refusal, which no input reaches, turn
-/// the frame upright first, as the decode stage did before.
+/// resample, a size whose read would hold more than the turn
+/// (see [`unturned_holds_less`]), and a backend refusal, which
+/// no input reaches, turn the frame upright first, as the
+/// decode stage did before.
 pub(in crate::engine) fn resize_lanczos3_unturned(
     mut img: DynamicImage,
     orientation: u32,
@@ -941,7 +943,8 @@ pub(in crate::engine) fn resize_lanczos3_unturned(
 /// (w, h), read from `img`, an 8-bit frame the EXIF
 /// `orientation` (2 to 8) turns upright; `None`, with `img` as it
 /// came, for another layout or orientation, a window outside the
-/// upright frame, and a size that needs no resample.
+/// upright frame, a size that needs no resample, and a size
+/// [`unturned_holds_less`] turns the frame first for.
 ///
 /// The upright resample is the backend's: its pass down the
 /// window's columns to `h` rows, then its pass along the rows to
@@ -986,7 +989,12 @@ fn resample_unturned(
     let (uw, uh) = upright((sw, sh), orientation);
     let inside = u64::from(x) + u64::from(ww) <= u64::from(uw)
         && u64::from(y) + u64::from(wh) <= u64::from(uh);
-    if !eight_bit || !inside || [ww, wh, w, h].contains(&0) || (ww, wh) == (w, h) {
+    if !eight_bit
+        || !inside
+        || [ww, wh, w, h].contains(&0)
+        || (ww, wh) == (w, h)
+        || !unturned_holds_less(orientation, (sw, sh), (ww, wh), (w, h))
+    {
         return None;
     }
     // The part of the stored frame the window covers, and the
@@ -1036,6 +1044,40 @@ fn resample_unturned(
         }
     }
     resampled
+}
+
+/// Whether [`resample_unturned`] takes a `ww` x `wh` window of
+/// the upright frame to `w` x `h`: only where reading the
+/// `sw` x `sh` stored frame holds no more than turning it
+/// upright first and resampling that, as the decode stage did
+/// before issue #805. Counted in pixels, beside the stored
+/// frame, which both hold throughout:
+///
+/// - The read holds its intermediate, `ww` x `h`, and its result,
+///   `w` x `h`; for 5 to 8, then the result and its transpose.
+/// - The turn holds a second frame for 5 to 8 (and for 2 and 3
+///   past the band size); then the backend holds its result and,
+///   when both sides change, the same intermediate.
+///
+/// So a size that keeps one side of the window, which the
+/// backend resamples in one pass with no intermediate, turns the
+/// frame first. So does a quarter turn's enlargement along the
+/// upright rows (`w` past `ww`) whose result passes half the
+/// stored frame: the result and its transpose then hold more
+/// than the turn's second frame, and more than the intermediate
+/// and the result of resampling the turned frame.
+pub(in crate::engine) fn unturned_holds_less(
+    orientation: u32,
+    (sw, sh): (u32, u32),
+    (ww, wh): (u32, u32),
+    (w, h): (u32, u32),
+) -> bool {
+    let (target, stored) = (
+        u128::from(w) * u128::from(h),
+        u128::from(sw) * u128::from(sh),
+    );
+    let widened = orientation >= 5 && w > ww && 2 * target > stored;
+    w != ww && h != wh && !widened
 }
 
 /// The two passes of [`resample_unturned`] over `view`, the part

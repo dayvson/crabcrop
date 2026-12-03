@@ -123,7 +123,12 @@ fn unturned_resamples_match_turning_first() {
                         let got = resize_lanczos3_unturned(img.clone(), orientation, window, w, h);
                         let read = UNTURNED_READS.get() > before;
                         assert_same(&got, &expected, &case);
-                        assert_eq!(read, orientation != 1, "{case}: read unturned {read}");
+                        // Every turn reads the stored frame, but
+                        // where that would hold more than turning
+                        // it first.
+                        let takes = orientation != 1
+                            && unturned_holds_less(orientation, (sw, sh), (ww, wh), (w, h));
+                        assert_eq!(read, takes, "{case}: read unturned {read}");
                         cases += 1;
                         unturned += usize::from(read);
                     }

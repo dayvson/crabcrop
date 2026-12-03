@@ -230,6 +230,40 @@ fn a_first_resize_holds_one_frame_at_every_orientation() {
     }
 }
 
+/// A first resize that enlarges the image along its upright rows
+/// holds no more at any EXIF orientation than upright: a quarter
+/// turn turns the frame first there, since transposing the
+/// enlarged result beside the stored frame held more than the
+/// turn (issue #805); and a resize that keeps one side holds the
+/// result alone beside the frame, with no intermediate. The
+/// frame is square, so every orientation makes the same image.
+#[test]
+fn a_first_enlargement_holds_no_more_than_upright() {
+    let (side, frame) = (400, 400 * 400 * 3);
+    for remainder in [
+        "800x0/filters:format(jpeg)",
+        "crop:800x800/filters:format(jpeg)",
+        "400x800/filters:format(jpeg)",
+        "800x400/filters:format(jpeg)",
+    ] {
+        let held = |orientation| {
+            let png = png_with_orientation(side, side, orientation);
+            render_peak(&png, "a.png", remainder)
+        };
+        let upright = held(1);
+        let peaks: Vec<_> = (2..=8).map(held).collect();
+        // Visible under `--nocapture`; captured in the gate.
+        eprintln!("{remainder} peaks for a {frame} byte frame: 1 {upright}, 2 to 8 {peaks:?}");
+        for (orientation, peak) in (2..=8).zip(peaks) {
+            assert!(
+                peak <= upright + frame / 4,
+                "{remainder}: orientation {orientation} held {peak} bytes, orientation 1 \
+                 {upright}, for a frame of {frame}"
+            );
+        }
+    }
+}
+
 /// `bytes`, an animated WebP, with its VP8X canvas declaring
 /// `width` x `height`: the frames stay where they are, as
 /// sub-rectangles of the larger canvas.
