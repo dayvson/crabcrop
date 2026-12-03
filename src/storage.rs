@@ -9140,7 +9140,7 @@ mod tests {
         // Issue #708: `put` writes each entry under its own key's
         // stem. A verified entry under another name was copied
         // there by someone else; the scan deletes it like a file
-        // that does not verify, so every record's file is the
+        // that cannot be an entry, so every record's file is the
         // one a write of its key replaces.
         let dir = temp_dir("scan-misnamed");
         let copy = {
@@ -9342,7 +9342,7 @@ mod tests {
         let old: Vec<String> = (0..3).map(|i| format!("old/{i}")).collect();
         let file = serialize_entry(&old[0], &image(&payload), &test_entry_key()).len();
         let one = charge_in(&std::env::temp_dir(), &old[0], file);
-        // Three entries, a file that does not verify, and a copy
+        // Three entries, a file that is not an entry, and a copy
         // of the newest under another key's name, in a budget
         // that holds two entries.
         let left = |dir: &Path| {
@@ -10097,5 +10097,393 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Check that `store`'s index and the entry files in `dir`
+    /// agree once the queued jobs have run (issue #803 review):
+    /// one file per record, of the length the record holds, and
+    /// no other; each charge what the record's key, file and
+    /// groups cost; the totals their sums; and the counts
+    /// `/metrics` reads say that nothing failed and nothing
+    /// waits. A learned group grows a charge without a write to
+    /// evict for it, so the budget is checked where a write or
+    /// the boot made room.
+    fn index_and_files_in_step(store: &DiskStore, dir: &Path) {
+        store.drain_now();
+        let mut on_disk: Vec<(String, usize)> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let stem = name.strip_suffix(".bin")?.to_string();
+                let len = entry.metadata().unwrap().len() as usize;
+                (stem.len() == 64).then_some((stem, len))
+            })
+            .collect();
+        on_disk.sort();
+        let inner = store.inner.lock().unwrap();
+        let mut indexed: Vec<(String, usize)> = inner
+            .entries
+            .values()
+            .map(|record| (record.stem.clone(), record.file_bytes))
+            .collect();
+        indexed.sort();
+        assert_eq!(indexed, on_disk, "the index and the files on disk");
+        for (key, record) in &inner.entries {
+            assert_eq!(record.stem, key_stem(key));
+            assert_eq!(
+                record.charge,
+                entry_charge(key, record.file_bytes, &record.groups, inner.block),
+                "{key}"
+            );
+            assert_eq!(inner.order.get(&record.stamp), Some(key));
+        }
+        assert_eq!(inner.order.len(), inner.entries.len());
+        let charged: usize = inner.entries.values().map(|record| record.charge).sum();
+        let blocks: usize = inner
+            .entries
+            .values()
+            .map(|record| in_blocks(record.file_bytes, inner.block))
+            .sum();
+        assert_eq!((inner.total_bytes, inner.block_bytes), (charged, blocks));
+        drop(inner);
+        assert_eq!((store.errors(), store.unlinks_failed()), (0, 0));
+        assert_eq!(store.queued(), (0, 0));
+        assert_eq!(store.ops_in_flight(), 0);
+    }
+
+    #[test]
+    fn entries_that_do_not_verify_among_real_ones_under_a_tight_budget_keep_the_index_and_the_files_in_step()
+     {
+        // Issue #803 review: entries that do not verify, indexed
+        // by their header, are charged, evicted, rewritten,
+        // purged and read among real ones, in a budget that holds
+        // about a third of what a previous run left. The boot
+        // keeps the newest that fit, verified or not. Then writes,
+        // lookups, reads with no wait, learned groups and group
+        // purges run in a seeded random order. No lookup serves an
+        // entry that does not verify; and after every step the
+        // index, its totals and the counts /metrics reads agree
+        // with the files on disk.
+        let key = test_entry_key();
+        let earlier = crate::url::entry_key(b"an earlier storage secret");
+        let dir = temp_dir("unverified-budget");
+        std::fs::create_dir_all(&dir).unwrap();
+        let block = volume_block(&dir);
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let all_groups = ["a", "b", "c"];
+        let pick_groups = |next: &mut dyn FnMut(usize) -> usize| -> Vec<&str> {
+            all_groups.into_iter().filter(|_| next(3) == 0).collect()
+        };
+        // The keys whose indexed copy does not verify, and the
+        // payload of every real copy.
+        let mut forged: HashSet<String> = HashSet::new();
+        let mut payloads: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut charges = Vec::new();
+        for i in 0..60 {
+            let name = format!("old/{i}");
+            let payload = vec![i as u8; 100 + next(20_000)];
+            let image = grouped_image(&payload, &pick_groups(&mut next));
+            let data = match i % 3 {
+                0 => serialize_entry(&name, &image, &key),
+                1 => serialize_entry(&name, &image, &earlier),
+                _ => {
+                    let mut data = serialize_entry(&name, &image, &key);
+                    let last = data.len() - 1;
+                    data[last] ^= 0xFF;
+                    data
+                }
+            };
+            let path = dir.join(format!("{}.bin", key_stem(&name)));
+            std::fs::write(&path, &data).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::UNIX_EPOCH
+                        + std::time::Duration::from_secs(1_000_000 + i as u64),
+                )
+                .unwrap();
+            charges.push(entry_charge(&name, data.len(), &image.groups, block));
+            if i % 3 == 0 {
+                payloads.insert(name, payload);
+            } else {
+                forged.insert(name);
+            }
+        }
+        let budget = charges.iter().sum::<usize>() / 3;
+        let store = DiskStore::open(&dir, budget, key.clone()).unwrap();
+        let (mut fit, mut sum) = (0, 0);
+        for charge in charges.iter().rev() {
+            if sum + charge > budget {
+                break;
+            }
+            sum += charge;
+            fit += 1;
+        }
+        let report = store.scan_report();
+        assert_eq!(
+            (
+                report.files,
+                report.entries,
+                report.deleted,
+                report.undeleted
+            ),
+            (60, fit, (60 - fit) as u64, 0)
+        );
+        let newest: Vec<String> = (60 - fit..60).map(|i| format!("old/{i}")).collect();
+        assert_eq!(lru_order(&store), newest);
+        assert!(newest.iter().any(|name| forged.contains(name)));
+        index_and_files_in_step(&store, &dir);
+        assert!(store.stats().1 <= budget);
+        // How the copies that do not verify went.
+        let (mut read, mut evicted, mut rewritten, mut purged, mut replaced) = (0, 0, 0, 0, 0);
+        let mut written = 0;
+        // Writes evict the oldest first, whether they verify or
+        // not.
+        while evicted == 0 {
+            assert!(
+                written < 10,
+                "no write evicted an entry that does not verify"
+            );
+            let before = store.keys();
+            written += 1;
+            let new = format!("new/{written}");
+            let payload = vec![(written % 251) as u8; 20_000];
+            store.put(&new, &image(&payload));
+            assert!(store.contains(&new) && store.stats().1 <= budget);
+            payloads.insert(new, payload);
+            evicted += before
+                .iter()
+                .filter(|key| forged.contains(*key) && !store.contains(key))
+                .count();
+            forged.retain(|key| store.contains(key));
+            index_and_files_in_step(&store, &dir);
+        }
+        for step in 0..400 {
+            let mut indexed = store.keys();
+            indexed.sort();
+            let Some(name) = (!indexed.is_empty()).then(|| indexed[next(indexed.len())].clone())
+            else {
+                continue;
+            };
+            let was_forged = forged.contains(&name);
+            match next(10) {
+                0..=3 => {
+                    let got = store.get(&name);
+                    if was_forged {
+                        assert!(got.is_none(), "{name} served at step {step}");
+                        assert!(!store.file_for(&key_stem(&name)).exists());
+                        read += 1;
+                    } else {
+                        assert_eq!(got.unwrap().bytes.as_ref(), payloads[&name].as_slice());
+                    }
+                }
+                4 => match store.get_cached(&name) {
+                    CachedRead::Hit(image, _) => {
+                        assert!(!was_forged, "{name} served at step {step}");
+                        assert_eq!(image.bytes.as_ref(), payloads[&name].as_slice());
+                    }
+                    CachedRead::Wait => {}
+                    CachedRead::Miss => panic!("{name} is indexed"),
+                },
+                5 | 6 => {
+                    written += 1;
+                    let new = format!("new/{written}");
+                    let payload = vec![(written % 251) as u8; 100 + next(20_000)];
+                    let groups = pick_groups(&mut next);
+                    store.put(&new, &grouped_image(&payload, &groups));
+                    assert!(store.contains(&new) && store.stats().1 <= budget);
+                    payloads.insert(new, payload);
+                    evicted += indexed
+                        .iter()
+                        .filter(|key| forged.contains(*key) && !store.contains(key))
+                        .count();
+                }
+                7 => {
+                    let learned = format!("z{step}");
+                    store.learn_groups(&name, &groups(&[&learned]), Bucket::Unknown);
+                    store.drain_now();
+                    assert_eq!(store.contains(&name), !was_forged, "{name}");
+                    rewritten += usize::from(was_forged);
+                }
+                8 => {
+                    store.purge_group(all_groups[next(3)]);
+                    purged += indexed
+                        .iter()
+                        .filter(|key| forged.contains(*key) && !store.contains(key))
+                        .count();
+                }
+                _ => {
+                    // A write of a key whose indexed copy does not
+                    // verify takes its place.
+                    let payload = vec![(step % 251) as u8; 100 + next(20_000)];
+                    store.put(&name, &image(&payload));
+                    assert_eq!(store.get(&name).unwrap().bytes.as_ref(), &payload[..]);
+                    payloads.insert(name.clone(), payload);
+                    replaced += usize::from(was_forged);
+                }
+            }
+            forged.retain(|key| store.contains(key) && !payloads.contains_key(key));
+            index_and_files_in_step(&store, &dir);
+        }
+        for name in forged.clone() {
+            assert!(store.get(&name).is_none(), "{name}");
+            read += 1;
+        }
+        index_and_files_in_step(&store, &dir);
+        assert!(
+            read > 0 && evicted > 0 && rewritten > 0 && purged > 0 && replaced > 0,
+            "read {read}, evicted {evicted}, rewritten {rewritten}, purged {purged}, replaced {replaced}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_lookups_of_an_entry_that_does_not_verify_at_once_serve_neither_and_delete_it_once() {
+        // Issue #803 review: two lookups read the same copy that
+        // does not verify before either checks it. The first to
+        // take the index lock removes the record with its charge
+        // and deletes the file; the other finds the record gone
+        // and is a miss. Neither serves it, nothing fails, and the
+        // index and the files stay in step.
+        for round in 0..20 {
+            let dir = temp_dir(&format!("unverified-twice-{round}"));
+            let keys: Vec<String> = ["forged", "good"].map(String::from).to_vec();
+            let payload = [9u8; 3000];
+            left_by_a_previous_run(&dir, &keys, &payload);
+            forge_payload(&dir.join(format!("{}.bin", key_stem("forged"))));
+            let store = Arc::new(DiskStore::open(&dir, 1_000_000, test_entry_key()).unwrap());
+            assert!(store.contains("forged"));
+            // Each lookup waits, its read done, until both have read.
+            let met = Arc::new((Mutex::new(0usize), Condvar::new()));
+            let meet = met.clone();
+            store.set_read_hold(Some(Arc::new(move || {
+                let (count, wake) = &*meet;
+                let mut count = count.lock().unwrap();
+                *count += 1;
+                wake.notify_all();
+                let _ = wake
+                    .wait_timeout_while(count, std::time::Duration::from_secs(10), |n| *n < 2)
+                    .unwrap();
+            })));
+            let lookups: Vec<_> = (0..2)
+                .map(|n| {
+                    let store = store.clone();
+                    std::thread::spawn(move || match n {
+                        0 => store.get("forged"),
+                        _ => store.get_with_id("forged").map(|(image, _)| image),
+                    })
+                })
+                .collect();
+            for lookup in lookups {
+                assert!(lookup.join().unwrap().is_none(), "round {round}");
+            }
+            store.set_read_hold(None);
+            assert_eq!(*met.0.lock().unwrap(), 2, "both read the copy");
+            assert!(!store.contains("forged"));
+            assert!(!store.file_for(&key_stem("forged")).exists());
+            assert_eq!(lru_order(&store), ["good"]);
+            index_and_files_in_step(&store, &dir);
+            assert_eq!(store.get("good").unwrap().bytes.as_ref(), &payload);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn entries_that_do_not_verify_written_over_or_deleted_while_the_boot_scan_runs_leave_the_index_in_step()
+     {
+        // Issue #803 review (#708): while the scan is held at a
+        // read, a write lands over one copy that does not verify
+        // and two such files are deleted. The scan has read the
+        // file it is held at and those before it, none after. A
+        // deleted file it read is indexed, as on main, and is a
+        // miss at its first lookup; one it had not read is gone
+        // when it looks. The written key serves its write whether
+        // the scan read the old file or not, another copy that
+        // does not verify is indexed and is a miss at its first
+        // lookup, and the index and the files agree. The scan is
+        // held at one deleted file's read first, then at its
+        // first read, whichever that is: the files come in no set
+        // order.
+        for held_at in [Some("deleted/0"), None] {
+            let dir = temp_dir(&format!("unverified-during-scan-{}", held_at.is_some()));
+            let keys: Vec<String> = ["written", "deleted/0", "deleted/1", "left", "good"]
+                .map(String::from)
+                .to_vec();
+            let payload = [5u8; 2000];
+            left_by_a_previous_run(&dir, &keys, &payload);
+            let file = |key: &str| dir.join(format!("{}.bin", key_stem(key)));
+            for key in &keys[..4] {
+                forge_payload(&file(key));
+            }
+            let store = Arc::new(DiskStore::unscanned(&dir, 1_000_000, test_entry_key()));
+            let open = Arc::new((Mutex::new(false), Condvar::new()));
+            let (held_tx, held) = std::sync::mpsc::channel();
+            let held_tx = Mutex::new(held_tx);
+            let gate = open.clone();
+            let target = held_at.map(file);
+            // The files the scan has read, in order.
+            let read = Arc::new(Mutex::new(Vec::new()));
+            let reading = read.clone();
+            store.set_hold(Some(Arc::new(move |kind, path| {
+                if kind == OpKind::Read && std::thread::current().name() == Some(SCAN_THREAD) {
+                    reading.lock().unwrap().push(path.to_path_buf());
+                }
+                if kind == OpKind::Read
+                    && std::thread::current().name() == Some(SCAN_THREAD)
+                    && target.as_deref().is_none_or(|target| target == path)
+                {
+                    let _ = held_tx.lock().unwrap().send(());
+                    let (flag, wake) = &*gate;
+                    let _ = wake
+                        .wait_timeout_while(
+                            flag.lock().unwrap(),
+                            std::time::Duration::from_secs(20),
+                            |open| !*open,
+                        )
+                        .unwrap();
+                }
+                Ok(())
+            })));
+            store.begin_scan();
+            held.recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            let read_before = read.lock().unwrap().clone();
+            store.put("written", &image(b"fresh"));
+            for key in ["deleted/0", "deleted/1"] {
+                std::fs::remove_file(file(key)).unwrap();
+            }
+            *open.0.lock().unwrap() = true;
+            open.1.notify_all();
+            let report = scan_ended(&store);
+            store.set_hold(None);
+            assert_eq!(report.phase, ScanPhase::Done);
+            for key in ["deleted/0", "deleted/1"] {
+                assert_eq!(
+                    store.contains(key),
+                    read_before.contains(&file(key)),
+                    "{key}"
+                );
+                assert!(store.get(key).is_none(), "{key}");
+            }
+            assert!(store.contains("left"));
+            assert!(store.get("left").is_none());
+            assert!(!file("left").exists());
+            assert_eq!(store.get("written").unwrap().bytes.as_ref(), b"fresh");
+            assert_eq!(store.get("good").unwrap().bytes.as_ref(), &payload);
+            let mut kept = store.keys();
+            kept.sort();
+            assert_eq!(kept, ["good", "written"]);
+            index_and_files_in_step(&store, &dir);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
