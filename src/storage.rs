@@ -1163,6 +1163,10 @@ struct CachedReads {
     /// [`CachedReads::learn`]). Until then, and after, every
     /// hit takes a slot.
     on: AtomicBool,
+    /// An open with `O_NOATIME` was refused because the entry
+    /// files belong to another user, and one without it was
+    /// not: the opens go without it from then on.
+    updates_atime: AtomicBool,
     /// Reads running now, each holding a permit: at most
     /// `permits`. A read whose device has stopped taking
     /// requests can stay in the kernel, holding its runtime
@@ -1175,6 +1179,10 @@ struct CachedReads {
     /// Test-only: opens made, whether they opened or not.
     #[cfg(test)]
     opens: AtomicUsize,
+    /// Test-only: an open with `O_NOATIME` is refused with
+    /// `EPERM`, as for a file another user owns.
+    #[cfg(test)]
+    owned_by_another: AtomicBool,
 }
 
 /// A permit of [`CachedReads`], given back when dropped.
@@ -1201,10 +1209,13 @@ impl Default for CachedReads {
         );
         Self {
             on: AtomicBool::new(false),
+            updates_atime: AtomicBool::new(false),
             running: AtomicUsize::new(0),
             permits: (workers / 2).max(1),
             #[cfg(test)]
             opens: AtomicUsize::new(0),
+            #[cfg(test)]
+            owned_by_another: AtomicBool::new(false),
         }
     }
 }
@@ -1252,19 +1263,49 @@ impl CachedReads {
     /// does not follow a symlink and does not wait for a FIFO's
     /// writer, as [`open_regular`]'s does, and its reads do not
     /// update the access time, which can wait on the
-    /// filesystem's journal.
+    /// filesystem's journal. A file another user owns refuses
+    /// `O_NOATIME` with `EPERM`: the open is made again without
+    /// it, and if that opens, every open from then on goes
+    /// without it, said once on stderr. Those reads may update
+    /// the access time, as a slot's read does, and the read's
+    /// permit bounds that wait as any other.
     fn open(&self, path: &Path) -> Option<std::fs::File> {
         use rustix::fs::{Mode, OFlags, ResolveFlags};
+        let open = |flags: OFlags| {
+            #[cfg(test)]
+            {
+                self.opens.fetch_add(1, Ordering::Relaxed);
+                if flags.contains(OFlags::NOATIME) && self.owned_by_another.load(Ordering::Relaxed)
+                {
+                    return Err(rustix::io::Errno::PERM);
+                }
+            }
+            rustix::fs::openat2(
+                rustix::fs::CWD,
+                path,
+                flags,
+                Mode::empty(),
+                ResolveFlags::CACHED,
+            )
+        };
         let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        #[cfg(test)]
-        self.opens.fetch_add(1, Ordering::Relaxed);
-        let opened = rustix::fs::openat2(
-            rustix::fs::CWD,
-            path,
-            flags | OFlags::NOATIME,
-            Mode::empty(),
-            ResolveFlags::CACHED,
-        );
+        let opened = if self.updates_atime.load(Ordering::Relaxed) {
+            open(flags)
+        } else {
+            match open(flags | OFlags::NOATIME) {
+                Err(rustix::io::Errno::PERM) => {
+                    let opened = open(flags);
+                    if opened.is_ok() && !self.updates_atime.swap(true, Ordering::Relaxed) {
+                        stderr_line!(
+                            "result storage: the entry files belong to another user, so reads \
+                             with no wait open them without O_NOATIME"
+                        );
+                    }
+                    opened
+                }
+                opened => opened,
+            }
+        };
         opened
             .map(std::fs::File::from)
             .map_err(|e| self.learn(e))
@@ -1273,9 +1314,9 @@ impl CachedReads {
 
     /// Stop trying after an answer that says no read can skip
     /// the wait: no `openat2`, or no `RESOLVE_CACHED` (Linux
-    /// before 5.12), no `RWF_NOWAIT` on this filesystem, no
-    /// `O_NOATIME` on a file this process does not own, or a
-    /// sandbox that refuses a call.
+    /// before 5.12), no `RWF_NOWAIT` on this filesystem, or a
+    /// sandbox that refuses a call (an `EPERM` that is not
+    /// `O_NOATIME`'s, see [`CachedReads::open`]).
     fn learn(&self, e: rustix::io::Errno) {
         use rustix::io::Errno;
         if matches!(
@@ -7260,6 +7301,44 @@ mod tests {
         assert!(matches!(store.get_cached("k"), CachedRead::Miss));
         assert!(matches!(store.get_cached("unknown"), CachedRead::Miss));
         assert!(store.cached_reads.on.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_read_with_no_wait_opens_another_users_entry_again_without_o_noatime() {
+        // Issue #797: a file another user owns refuses O_NOATIME
+        // with EPERM, as an entry directory a deployment copied
+        // in as another user would. The read opens it again
+        // without the flag and serves it, the opens go without
+        // it from then on, and the reads stay on. Making such a
+        // file needs root, so the store refuses the flag here as
+        // the kernel does.
+        let dir = temp_dir("cached-owner");
+        let store = DiskStore::open(&dir, 1_000_000, test_entry_key()).unwrap();
+        store.put("k", &image(b"payload"));
+        if !store.cached_reads.on.load(Ordering::Relaxed) {
+            eprintln!("skipped: this volume takes no reads without a wait");
+            return;
+        }
+        let reads = &store.cached_reads;
+        reads.owned_by_another.store(true, Ordering::Relaxed);
+        let hit = |opens: usize| {
+            let before = store.cached_read_opens();
+            let read = store.get_cached("k");
+            assert!(
+                matches!(&read, CachedRead::Hit(image, _) if image.bytes.as_ref() == b"payload"),
+                "another user's entry read {read:?}"
+            );
+            assert_eq!(store.cached_read_opens() - before, opens);
+        };
+        hit(2);
+        assert!(reads.updates_atime.load(Ordering::Relaxed));
+        assert!(
+            reads.on.load(Ordering::Relaxed),
+            "EPERM turned the reads off"
+        );
+        hit(1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
