@@ -1140,8 +1140,16 @@ fn shutdown_signal() -> impl std::future::Future<Output = ()> {
 /// deflate streams that inflate to the same data, #846; and
 /// SVG sources drawn by resvg 0.50, which fits a pattern
 /// tile that lands at a fraction of a pixel to its rounded
-/// size and reads a `feDisplacementMap` map unpremultiplied,
-/// so renders of an SVG that uses either change, #846).
+/// size, reads a `feDisplacementMap` map unpremultiplied,
+/// resolves `currentColor` in `flood-color` and `color` to
+/// the inherited color, applies a `<style>` whose `type` is
+/// empty or `text/css` in any letter case, reads a style
+/// sheet in an embedded SVG image past a comment inside it,
+/// leaves an empty group out of its parent's bounding box,
+/// measures filter primitive subregions in
+/// `objectBoundingBox` units against the element, and draws
+/// a `textPath` whose `path` attribute holds its path, so
+/// renders of an SVG that uses any of these change, #846).
 const RENDERING_VERSION: u32 = 10;
 
 /// Fingerprint the configuration that shapes rendered
