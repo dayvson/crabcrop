@@ -63,9 +63,33 @@ fn upload_body_due(
     started + UPLOAD_BODY_GRACE + Duration::from_millis(paced) + waited
 }
 
+/// The first room an upload body's buffer takes (see
+/// [`upload_room`]): 256 KiB, or the body's length when that is
+/// smaller.
+pub(super) const UPLOAD_FIRST_ROOM: usize = 256 * 1024;
+
+/// The room an upload body's buffer, holding `capacity` bytes,
+/// takes for `received` bytes in all, when they do not fit (issue
+/// #864): twice what it holds, at least [`UPLOAD_FIRST_ROOM`], and
+/// no more than `limit`, the body's declared length or the upload
+/// cap, unless the body has passed it. The buffer grows to exactly
+/// this room, and its charge with it, so the buffer never holds
+/// more than it is charged, and a body that declares its length
+/// ends with a buffer of that length.
+pub(super) fn upload_room(capacity: usize, received: usize, limit: usize) -> usize {
+    capacity
+        .saturating_mul(2)
+        .max(UPLOAD_FIRST_ROOM)
+        .min(limit)
+        .max(received)
+}
+
 /// Read an upload body of at most `cap` bytes, charging it
 /// to `charge` as it arrives (issue #403), in steps so a
-/// trickling client does not touch the budget per frame.
+/// trickling client does not touch the budget per frame: each
+/// step is the room its buffer grows to ([`upload_room`]), so
+/// the charge covers the buffer at every step (issue #864), and
+/// a complete body is charged and held at its length.
 /// [`LoadError::TooLarge`] past the cap,
 /// [`LoadError::Network`] for an unreadable body,
 /// [`LoadError::Timeout`] for a body that falls behind
@@ -77,7 +101,14 @@ pub(in crate::server) async fn read_upload_body(
     charge: &crate::loader::SourceCharge,
 ) -> Result<Vec<u8>, LoadError> {
     use axum::body::HttpBody as _;
-    const STEP: usize = 256 * 1024;
+    // The body's length, when the request declares one within
+    // the cap (`Content-Length`), or the cap.
+    let limit = body
+        .size_hint()
+        .exact()
+        .and_then(|len| usize::try_from(len).ok())
+        .filter(|&len| len <= cap)
+        .unwrap_or(cap);
     let started = tokio::time::Instant::now();
     let mut waited = Duration::ZERO;
     let mut out = Vec::new();
@@ -97,12 +128,18 @@ pub(in crate::server) async fn read_upload_body(
         if received > cap {
             return Err(LoadError::TooLarge { limit: cap as u64 });
         }
-        let step = received.div_ceil(STEP).saturating_mul(STEP);
-        let waiting = tokio::time::Instant::now();
-        charge.grow_to(step.min(cap).max(received)).await?;
-        waited += waiting.elapsed();
+        if received > out.capacity() {
+            let room = upload_room(out.capacity(), received, limit);
+            let waiting = tokio::time::Instant::now();
+            charge.grow_to(room).await?;
+            waited += waiting.elapsed();
+            out.reserve_exact(room - out.len());
+        }
         out.extend_from_slice(&data);
     }
+    // A body that declared no length holds up to twice its
+    // bytes; it keeps only them.
+    out.shrink_to_fit();
     charge.shrink_to(out.len());
     Ok(out)
 }
