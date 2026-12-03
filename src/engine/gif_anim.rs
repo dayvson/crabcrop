@@ -80,16 +80,19 @@ impl<R: Read> GifFrames<R> {
 /// same length that holds what the previous frames left there,
 /// and then dispose of the run in `previous` as `dispose` says.
 /// A frame pixel whose alpha is 0 leaves the canvas pixel as it
-/// was.
+/// was. Both runs are whole RGBA pixels, `4 * n` bytes, so no
+/// byte is left over the pixels.
 fn composite_run(
     dispose: gif::DisposalMethod,
     frame: &[u8],
     canvas: &mut [u8],
     previous: &mut [u8],
 ) {
-    for (from, to) in frame.chunks_exact(4).zip(canvas.chunks_exact_mut(4)) {
+    let (from, rest) = frame.as_chunks::<4>();
+    debug_assert!(rest.is_empty() && frame.len() == canvas.len());
+    for (from, to) in from.iter().zip(canvas.as_chunks_mut::<4>().0) {
         if from[3] != 0 {
-            to.copy_from_slice(from);
+            *to = *from;
         }
     }
     dispose_run(dispose, canvas, previous);
@@ -170,11 +173,14 @@ impl<R: Read> Iterator for GifFrames<R> {
         let screen = if (left, top) == (0, 0) && (width, height) == (frame_width, frame_height) {
             // The frame covers the screen: it becomes the screen,
             // with what the previous frames left where it is
-            // transparent.
+            // transparent. Both are the screen's RGBA pixels, so no
+            // byte is left over the pixels.
             let pixels: &mut [u8] = &mut decoded;
-            for (from, to) in previous.chunks_exact(4).zip(pixels.chunks_exact_mut(4)) {
+            let (from, rest) = previous.as_chunks::<4>();
+            debug_assert!(rest.is_empty() && previous.len() == pixels.len());
+            for (from, to) in from.iter().zip(pixels.as_chunks_mut::<4>().0) {
                 if to[3] == 0 {
-                    to.copy_from_slice(from);
+                    *to = *from;
                 }
             }
             dispose_run(dispose, pixels, previous);
