@@ -2503,6 +2503,15 @@ impl DiskStore {
         self.uncached.store(uncached, Ordering::Relaxed);
     }
 
+    /// Test-only: whether [`DiskStore::get_cached`] still reads
+    /// with no wait (issue #797): the directory check found the
+    /// volume local, and no answer since has turned the reads
+    /// off.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn reads_with_no_wait(&self) -> bool {
+        self.cached_reads.on.load(Ordering::Relaxed)
+    }
+
     /// Read the copy indexed under `key`, with its record id.
     /// The copy carries every group its record holds, also
     /// ones its file has not caught up with. A read whose
@@ -7081,6 +7090,81 @@ mod tests {
             "the link is deleted like a corrupt entry"
         );
         assert!(target.is_file(), "the link's target is left alone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_read_with_no_wait_serves_only_a_regular_entry_of_its_own_key() {
+        // Issue #797, keeping issue #545: the read a request
+        // makes on its own task opens and checks what is at the
+        // entry path as a slot's read does. It does not follow a
+        // symlink, even to the key's own valid copy, does not
+        // wait on a FIFO with a writer, reads nothing that is not
+        // a regular file, and serves no copy of another key, none
+        // past its size limit and none whose record went. Each is
+        // left to the slot's read, which removes what is not the
+        // key's entry, and none turns the reads off.
+        use rustix::fs::{Mode, OFlags};
+        let dir = temp_dir("cached-kinds");
+        let store = DiskStore::open(&dir, 1_000_000, test_entry_key()).unwrap();
+        store.put("k", &image(b"payload"));
+        if !store.cached_reads.on.load(Ordering::Relaxed) {
+            eprintln!("skipped: this volume takes no reads without a wait");
+            return;
+        }
+        let id = match store.get_cached("k") {
+            CachedRead::Hit(image, id) => {
+                assert_eq!(image.bytes.as_ref(), b"payload");
+                id
+            }
+            other => panic!("the cached entry read {other:?}"),
+        };
+        let waits = |read: CachedRead| matches!(read, CachedRead::Wait);
+        let path = store.file_for(&key_stem("k"));
+        let moved = dir.join("moved-entry");
+        std::fs::rename(&path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &path).unwrap();
+        assert!(waits(store.get_cached("k")), "a symlink was followed");
+        std::fs::remove_file(&path).unwrap();
+        store.put("other", &image(b"other"));
+        std::fs::copy(store.file_for(&key_stem("other")), &path).unwrap();
+        assert!(waits(store.get_cached("k")), "another key's copy served");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(waits(store.get_cached("k")), "a directory was read");
+        std::fs::remove_dir(&path).unwrap();
+        make_fifo(&path);
+        // A write end opens without waiting only while the FIFO
+        // has a reader, so a reader opens first.
+        let flags = OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let reader = rustix::fs::open(&path, OFlags::RDONLY | flags, Mode::empty()).unwrap();
+        let writer = rustix::fs::open(&path, OFlags::WRONLY | flags, Mode::empty()).unwrap();
+        drop(reader);
+        let read = unparked(&path, Some(writer), "a read with no wait", || {
+            store.get_cached("k")
+        });
+        assert!(waits(read), "a FIFO was read");
+        assert!(store.cached_reads.on.load(Ordering::Relaxed));
+        // The slot's read removes the FIFO as before.
+        assert!(store.get("k").is_none());
+        assert!(!store.contains("k"));
+        assert!(std::fs::symlink_metadata(&path).is_err());
+        // A copy past the limit is read through a slot.
+        let large = vec![7u8; CACHED_READ_MAX + 1];
+        store.put("large", &image(&large));
+        assert!(waits(store.get_cached("large")), "a large copy read");
+        assert_eq!(store.get("large").unwrap().bytes.as_ref(), &large[..]);
+        // A copy whose record went is a miss, as for a slot.
+        store.put("k", &image(b"payload"));
+        assert!(!store.forget_if("k", id), "the old record came back");
+        let CachedRead::Hit(_, id) = store.get_cached("k") else {
+            panic!("the rewritten entry was not read");
+        };
+        assert!(store.forget_if("k", id));
+        assert!(matches!(store.get_cached("k"), CachedRead::Miss));
+        assert!(matches!(store.get_cached("unknown"), CachedRead::Miss));
+        assert!(store.cached_reads.on.load(Ordering::Relaxed));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

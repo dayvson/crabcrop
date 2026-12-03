@@ -287,6 +287,13 @@ async fn an_entry_the_page_cache_holds_is_served_while_every_disk_slot_is_held()
     let store = state.store.clone().unwrap();
     let key = "40x24/example.com/i.png";
     store.put(key, &tier_test_entry());
+    if !store.reads_with_no_wait() {
+        // A network, FUSE or other volume the reads leave alone,
+        // such as a scratch directory on ZFS.
+        eprintln!("skipped: the scratch volume takes no reads with no wait");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
     let held = DiskSlotsHeld::hold(&store, 32).await;
     let found = disk_lookup(&state, key, std::time::Duration::from_millis(500)).await;
     let (image, status) = found.expect("the entry was not served with every slot held");
@@ -325,11 +332,16 @@ async fn an_entry_the_page_cache_dropped_is_read_through_a_slot_with_the_same_by
     let file = std::fs::File::open(entry_file(&dir, key)).unwrap();
     file.sync_all().unwrap();
     rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed).unwrap();
+    // A read with no wait that misses still starts reading the
+    // pages it asked for, and from the start of a file the
+    // kernel reads ahead, so the probe reads the last byte
+    // alone: the lookup's read, from the start, still misses.
     let mut probe = [0u8; 1];
+    let last = file.metadata().unwrap().len() - 1;
     let evicted = rustix::io::preadv2(
         &file,
         &mut [std::io::IoSliceMut::new(&mut probe)],
-        0,
+        last,
         rustix::io::ReadWriteFlags::NOWAIT,
     ) == Err(rustix::io::Errno::AGAIN);
     if !evicted {
