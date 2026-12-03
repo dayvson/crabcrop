@@ -1003,6 +1003,34 @@ fn render_seeds_satisfy_the_invariants() {
 }
 
 #[test]
+fn seeds_whose_frame_disagrees_with_its_size_are_refused() {
+    // Two animated WebPs whose lossy frame with alpha codes
+    // another size than its ANMF header states, and an SVG that
+    // embeds one: image-webp's chroma upsampling panicked on
+    // such a frame in a nightly run of each target. The render
+    // refuses them as undecodable, and the decode harness runs
+    // them (and the SVG) through without a panic.
+    let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("corpus");
+    for name in [
+        "webp-anim-alpha-stream-wider",
+        "webp-anim-alpha-stream-zero-width",
+    ] {
+        let seed = std::fs::read(corpus.join("render").join(name)).unwrap();
+        assert!(
+            matches!(
+                crabcrop_fuzz::check_render(&seed),
+                crabcrop_fuzz::RenderOutcome::Refused(EngineError::Decode(_))
+            ),
+            "{name}"
+        );
+        crabcrop_fuzz::check_decode(&std::fs::read(corpus.join("decode").join(name)).unwrap());
+    }
+    crabcrop_fuzz::check_decode(
+        &std::fs::read(corpus.join("decode/svg-webp-alpha-stream-wider")).unwrap(),
+    );
+}
+
+#[test]
 fn the_render_corpus_reaches_the_scaled_jpeg_decode() {
     // Issue #710: a render whose first resize shrinks a JPEG
     // far enough decodes it at reduced scale, and that frame's
@@ -1043,11 +1071,13 @@ fn the_render_corpus_reaches_the_scaled_jpeg_decode() {
 #[test]
 fn render_truncations_and_mutations_satisfy_the_invariants() {
     // Every truncation of the smallest JPEG the scaled decode
-    // takes and of the smallest animated WebP lands in a header,
-    // a scan or a chunk; each byte of the JPEG in turn also
-    // becomes a zero, a fill byte or a letter, as in the decode
-    // sweeps above. The WebP's single-byte mutations are left to
-    // the fuzzer, as the decode target's are.
+    // takes and of the smallest animated WebP that renders (the
+    // two whose frame the engine refuses for its size are
+    // smaller) lands in a header, a scan or a chunk; each byte
+    // of the JPEG in turn also becomes a zero, a fill byte or a
+    // letter, as in the decode sweeps above. The WebP's
+    // single-byte mutations are left to the fuzzer, as the
+    // decode target's are.
     let seeds = render_seeds();
     let jpeg = seeds
         .iter()
@@ -1056,9 +1086,15 @@ fn render_truncations_and_mutations_satisfy_the_invariants() {
         .expect("a JPEG seed the scaled decode takes");
     let webp = seeds
         .iter()
-        .filter(|s| s.starts_with(b"RIFF"))
+        .filter(|s| {
+            s.starts_with(b"RIFF")
+                && matches!(
+                    crabcrop_fuzz::check_render(s),
+                    crabcrop_fuzz::RenderOutcome::Rendered { animated: true, .. }
+                )
+        })
         .min_by_key(|s| s.len())
-        .expect("an animated WebP seed");
+        .expect("an animated WebP seed that renders");
     for seed in [jpeg, webp] {
         for end in 0..=seed.len() {
             crabcrop_fuzz::check_render(&seed[..end]);

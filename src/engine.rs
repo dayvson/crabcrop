@@ -83,7 +83,9 @@ pub(in crate::engine) use animated::{
     encode_animated_gif_on, gif_frame_workers, in_index_order, open_webp_animation, survey_trims,
     webp_frames_through_libwebp,
 };
-pub(crate) use animated::{animated_output_format, is_animated_gif, is_animated_webp};
+pub(crate) use animated::{
+    animated_output_format, check_webp_frame_sizes, is_animated_gif, is_animated_webp,
+};
 mod chain;
 pub(in crate::engine) use chain::{ApplyOutcome, ChainState};
 #[cfg(test)]

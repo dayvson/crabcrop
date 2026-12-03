@@ -17160,6 +17160,72 @@ async fn undocumented_formats_fail_as_sources_and_uploads() {
 }
 
 #[tokio::test]
+async fn a_webp_frame_whose_stream_disagrees_with_its_size_fails_as_undecodable() {
+    // An animated WebP whose lossy frame with alpha codes
+    // another size than its ANMF header states (the decode
+    // fuzz corpus seeds) made image-webp panic: the render,
+    // a watermark and an upload answered 500. Each is now
+    // the decode failure any undecodable source, watermark
+    // or upload gets, and the server serves on.
+    let seeds = [
+        include_bytes!("../../fuzz/corpus/decode/webp-anim-alpha-stream-wider").to_vec(),
+        include_bytes!("../../fuzz/corpus/decode/webp-anim-alpha-stream-zero-width").to_vec(),
+    ];
+    let base = spawn_app(false).await;
+    let png = spawn_image_server().await;
+    for (i, seed) in seeds.iter().enumerate() {
+        let src = spawn_bytes_server(seed.clone()).await;
+        for remainder in [
+            format!("2x0/{src}"),
+            format!("2x0/filters:format(png)/{src}"),
+            format!(
+                "filters:watermark({},0,0,100)/{png}",
+                src.replace(':', "%3A").replace('/', "%2F")
+            ),
+        ] {
+            let resp = client()
+                .get(format!("{base}/{}/{remainder}", sign(&remainder)))
+                .header("accept", "application/json")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_GATEWAY,
+                "seed {i}: {remainder}"
+            );
+            let body: serde_json::Value =
+                serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+            assert_eq!(
+                body["error"]["code"], "decode_failed",
+                "seed {i}: {remainder}"
+            );
+        }
+    }
+    let resp = client()
+        .get(format!("{base}/{}/2x0/{png}", sign(&format!("2x0/{png}"))))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let dir = upload_dir("frame-size");
+    let base = spawn_app_with_upload(&dir, 10 * 1024 * 1024, false).await;
+    for (i, seed) in seeds.iter().enumerate() {
+        let name = format!("seed-{i}.webp");
+        let sig = crate::url::upload_signature(SECRET, &name);
+        let resp = client()
+            .put(format!("{base}/upload/{sig}/{name}"))
+            .body(seed.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE, "{name}");
+        assert!(!dir.join(&name).exists(), "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn concurrent_uploads_to_one_new_name_create_exactly_once() {
     // Two signed PUTs racing for one new name with
     // overwriting off: exactly one creates, the other

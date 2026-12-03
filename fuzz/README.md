@@ -304,7 +304,13 @@ hundred-odd bytes charged from their headers before any
 frame decodes, as the GIF budget seeds are: one whose
 VP8X canvas is past the decode allocation budget, and one
 whose frame count times its canvas is past the
-decoded-pixel budget.
+decoded-pixel budget; two animated WebP files of 118 bytes
+whose one 1x3 lossy frame with alpha carries a bitstream
+coded 2x3 in one and 0x3 in the other, on which image-webp
+0.2.4 panicked in its chroma upsampling before the engine
+refused a frame whose bitstream disagrees with its stated
+size; and an SVG that embeds the first of them as a data
+URL, which the rasterizer draws without it.
 `corpus/decode/` also seeds shapes
 the server refuses: an OpenEXR file, whose
 decoder is not compiled in, and an AV1 still under a
@@ -360,4 +366,7 @@ any scale), two it stands down for (a grayscale and a
 truncated file), and five small animated WebPs: a tiny
 canvas, blended frames with alpha, lossy and lossless frames
 side by side, a disposal to the background colour, and a
-file without the alpha flag.
+file without the alpha flag; and the two 118-byte animated
+WebPs of `corpus/decode/` whose lossy frame with alpha
+disagrees with its stated size, which the render refuses as
+undecodable.
