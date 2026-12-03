@@ -1131,7 +1131,26 @@ fn shutdown_signal() -> impl std::future::Future<Output = ()> {
 /// bits is narrowed to 8 bits before it is resampled, so a
 /// resized render of such a source moves by at most one level a
 /// sample on about a tenth of the frame #814).
-const RENDERING_VERSION: u32 = 9;
+///
+/// 10: the first release after 0.16.0, which changes output
+/// for existing URLs (PNG output deflated through flate2,
+/// whose backend is now zlib-rs: the image data of a
+/// `palette` PNG, the `iCCP` chunk of a `keep_profile` PNG
+/// and a compressed XMP `iTXt` chunk come out as other
+/// deflate streams that inflate to the same data, #852; and
+/// SVG sources drawn by resvg 0.50, which fits a pattern
+/// tile that lands at a fraction of a pixel to its rounded
+/// size, reads a `feDisplacementMap` map unpremultiplied,
+/// resolves `currentColor` in `flood-color` and `color` to
+/// the inherited color, applies a `<style>` whose `type` is
+/// empty or `text/css` in any letter case, reads a style
+/// sheet in an embedded SVG image past a comment inside it,
+/// leaves an empty group out of its parent's bounding box,
+/// measures filter primitive subregions in
+/// `objectBoundingBox` units against the element, and draws
+/// a `textPath` whose `path` attribute holds its path, so
+/// renders of an SVG that uses any of these change, #852).
+const RENDERING_VERSION: u32 = 10;
 
 /// Fingerprint the configuration that shapes rendered
 /// output (audit R2-08): the rendering version, the
