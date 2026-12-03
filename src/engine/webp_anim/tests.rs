@@ -689,10 +689,12 @@ impl std::fmt::Debug for Frames {
 
 /// `decode_webp_frames` answers `bytes` exactly as the image
 /// crate's iterator does: the same frames, the same error, or
-/// the same panic, except for a file with a lossy frame with
-/// alpha whose stream codes another size than its header
-/// states, which it refuses whatever the iterator makes of it
-/// (see `check_webp_frame_sizes`). Returns its answer.
+/// the same panic, except for a file with a frame whose stream
+/// codes another size than its header states, which it refuses
+/// from the headers (see `check_webp_frame_sizes`). The iterator
+/// refuses such a frame too, unless it is lossy with alpha: then
+/// it may panic, or decode it at the wrong size. Returns the
+/// answer.
 fn assert_same_answer(what: &str, bytes: &[u8]) -> Outcome {
     let want = outcome(|| by_image_crate(bytes));
     let got = outcome(|| decode_webp_frames(bytes, None));
@@ -700,6 +702,13 @@ fn assert_same_answer(what: &str, bytes: &[u8]) -> Outcome {
     match (&got, &want) {
         (Outcome::Error(got), _) if refused_for_its_size.is_some() => {
             assert_eq!(Some(got), refused_for_its_size.as_ref(), "{what}");
+            let frame = frame_of_another_size(bytes, u32::MAX).expect("the frame refused");
+            if frame.kind != StreamKind::LossyWithAlpha {
+                assert!(
+                    matches!(want, Outcome::Error(_)),
+                    "{what}: the image crate answers {want:?}"
+                );
+            }
         }
         (Outcome::Frames(got), Outcome::Frames(want)) => {
             assert_same_frames(what, got, want);
@@ -820,14 +829,16 @@ fn a_frame_outside_the_canvas_gets_the_image_crates_error() {
 }
 
 #[test]
-fn a_bitstream_of_another_size_than_its_frame_gets_the_image_crates_answer() {
+fn a_bitstream_of_another_size_than_its_frame_is_refused() {
     // The ANMF header states one size and the bitstream codes
     // another, larger or smaller, for each kind of frame. The
-    // walk never composites such a frame. The lossy frame with
-    // alpha (frame 1) is refused before the image crate's
-    // iterator sees it, which panics on some of these (see
-    // `a_lossy_frame_with_alpha_of_another_size_is_refused`); the
-    // other two get its answer.
+    // walk never composites such a frame, and each is refused
+    // from the headers before the image crate's iterator sees
+    // it. The iterator refuses the lossy frame without alpha
+    // (frame 0) and the lossless one (frame 2) itself, with the
+    // same error, and panics on some lossy frames with alpha
+    // (frame 1, see
+    // `a_lossy_frame_with_alpha_of_another_size_is_refused`).
     for index in 0..3 {
         for (dw, dh) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1), (-3, -2)] {
             let mut frames = three_frames();
@@ -841,36 +852,186 @@ fn a_bitstream_of_another_size_than_its_frame_gets_the_image_crates_answer() {
             let bytes = animation(canvas, true, BACKGROUND, 0, &frames);
             let what = format!("frame {index} stated {dw:+},{dh:+} off its bitstream");
             assert!(falls_back(&bytes), "{what}");
-            if index == 1 {
-                let Err(EngineError::Decode(why)) = decode_webp_frames(&bytes, None) else {
-                    panic!("{what}: decoded");
-                };
-                assert!(why.contains("inconsistent image sizes"), "{what}: {why}");
-                continue;
-            }
+            let Err(EngineError::Decode(why)) = decode_webp_frames(&bytes, None) else {
+                panic!("{what}: decoded");
+            };
             assert!(
-                !matches!(assert_same_answer(&what, &bytes), Outcome::Frames(_)),
-                "{what}: decoded"
+                why.starts_with(&format!("WebP frame {} states ", index + 1))
+                    && why.ends_with(": inconsistent image sizes"),
+                "{what}: {why}"
             );
+            if index != 1 {
+                let Err(EngineError::Decode(image_crate)) = by_image_crate(&bytes) else {
+                    panic!("{what}: the image crate decodes it");
+                };
+                assert!(image_crate.contains("image sizes"), "{what}: {image_crate}");
+            }
         }
     }
 }
 
-/// A lossy frame with alpha's bitstream chunks (`ALPH`, then
-/// `VP8 `) with `width` by `height` written into the lossy
-/// stream's frame header in place of the size it codes. The
-/// rest of the stream is unchanged.
+/// A frame's bitstream chunks (`VP8 `, `ALPH` then `VP8 `, or
+/// `VP8L`) with `width` by `height` written into the stream's
+/// header in place of the size it codes. The rest of the stream
+/// is unchanged.
 fn with_coded_size(bitstream: &[u8], width: u16, height: u16) -> Vec<u8> {
-    assert_eq!(&bitstream[..4], b"ALPH");
-    let alph_size = u32::from_le_bytes(bitstream[4..8].try_into().unwrap()) as usize;
-    let lossy_at = 8 + alph_size + (alph_size & 1);
+    let mut out = bitstream.to_vec();
+    if &bitstream[..4] == b"VP8L" {
+        // The signature byte, then 14 bits each of width and
+        // height less one under the alpha hint and the version.
+        let at = 8 + 1;
+        let bits = u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+        let size = u32::from(width - 1) | u32::from(height - 1) << 14;
+        out[at..at + 4].copy_from_slice(&(bits & !0x0fff_ffff | size).to_le_bytes());
+        return out;
+    }
+    let lossy_at = if &bitstream[..4] == b"ALPH" {
+        let alph_size = u32::from_le_bytes(bitstream[4..8].try_into().unwrap()) as usize;
+        8 + alph_size + (alph_size & 1)
+    } else {
+        0
+    };
     assert_eq!(&bitstream[lossy_at..lossy_at + 4], b"VP8 ");
     // The chunk header, then the frame tag and the start code.
     let size_at = lossy_at + 8 + 6;
-    let mut out = bitstream.to_vec();
     out[size_at..size_at + 2].copy_from_slice(&width.to_le_bytes());
     out[size_at + 2..size_at + 4].copy_from_slice(&height.to_le_bytes());
     out
+}
+
+#[test]
+fn a_lossy_or_lossless_frame_of_another_size_is_refused_from_its_headers() {
+    // The stream of the lossy frame without alpha (frame 1, 40x30)
+    // or of the lossless one (frame 3, 16x12) codes another size
+    // than its ANMF header states, down to one pixel and up to the
+    // largest size each kind of header can state. Each is refused
+    // from the headers, before any frame decodes, with the error
+    // the image crate's iterator gives the smaller ones itself.
+    let frames = three_frames();
+    for (index, sizes, kind) in [
+        (0, [(41, 30), (40, 29), (1, 1), (16_383, 16_383)], "lossy"),
+        (
+            2,
+            [(17, 12), (16, 11), (1, 1), (16_384, 16_384)],
+            "lossless",
+        ),
+    ] {
+        let (stated_w, stated_h) = (frames[index].width, frames[index].height);
+        for (width, height) in sizes {
+            let mut damaged = frames.clone();
+            damaged[index].bitstream = with_coded_size(&frames[index].bitstream, width, height);
+            let bytes = three_frame_file(&damaged);
+            let what = format!("a {width}x{height} {kind} stream in a {stated_w}x{stated_h} frame");
+            assert!(falls_back(&bytes), "{what}");
+            let want = format!(
+                "WebP frame {} states {stated_w}x{stated_h} and its {kind} stream codes \
+                 {width}x{height}: inconsistent image sizes",
+                index + 1
+            );
+            assert_eq!(
+                decode_webp_frames(&bytes, None).err(),
+                Some(EngineError::Decode(want.clone())),
+                "{what}"
+            );
+            if width < 100 {
+                let Err(EngineError::Decode(image_crate)) = by_image_crate(&bytes) else {
+                    panic!("{what}: the image crate decodes it");
+                };
+                assert!(image_crate.contains("image sizes"), "{what}: {image_crate}");
+            }
+            // The same frame alone, first: the still decode and the
+            // upload check refuse it too.
+            let alone = TestFrame {
+                x: 0,
+                y: 0,
+                ..damaged[index].clone()
+            };
+            let bytes = animation((stated_w, stated_h), true, BACKGROUND, 0, &[alone]);
+            let want = want.replace(&format!("frame {}", index + 1), "frame 1");
+            for (path, result) in [
+                ("still", crate::engine::decode_image(&bytes).map(|_| ())),
+                ("upload", crate::engine::validate_source_image(&bytes)),
+            ] {
+                assert_eq!(
+                    result,
+                    Err(EngineError::Decode(want.clone())),
+                    "{what}, {path}"
+                );
+            }
+        }
+    }
+}
+
+/// A still WebP with a VP8X chunk: `canvas`, the alpha flag when
+/// `alpha`, then the bitstream `chunks`.
+fn vp8x_still(canvas: (u32, u32), alpha: bool, chunks: &[u8]) -> Vec<u8> {
+    let mut vp8x = vec![if alpha { 0x10 } else { 0 }, 0, 0, 0];
+    vp8x.extend_from_slice(&u24_le(canvas.0 - 1));
+    vp8x.extend_from_slice(&u24_le(canvas.1 - 1));
+    let mut file = b"RIFF\0\0\0\0WEBP".to_vec();
+    file.extend_from_slice(&riff_chunk(b"VP8X", &vp8x));
+    file.extend_from_slice(chunks);
+    let riff_size = (file.len() - 8) as u32;
+    file[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    file
+}
+
+#[test]
+fn a_still_whose_stream_disagrees_with_its_canvas_is_refused_from_its_headers() {
+    // A still with a VP8X chunk states its size in that chunk's
+    // canvas, and its stream codes one of its own. libwebp refuses
+    // the still when the two disagree, and the image crate's
+    // decode, which takes it then, refuses it as well; the engine
+    // refuses it from the headers before that decode, for each
+    // kind of stream.
+    let frames = three_frames();
+    for (frame, alpha, kind) in [
+        (&frames[0], false, "lossy"),
+        (&frames[1], true, "lossy"),
+        (&frames[2], true, "lossless"),
+    ] {
+        let size = (frame.width, frame.height);
+        let fitting = vp8x_still(size, alpha, &frame.bitstream);
+        assert!(frame_of_another_size(&fitting, 1).is_none(), "{kind}");
+        let image = crate::engine::decode_image(&fitting).expect("the still decodes");
+        assert_eq!((image.width(), image.height()), size);
+        for (width, height) in [(size.0 + 1, size.1), (size.0, size.1 - 1)] {
+            let bytes = vp8x_still((width, height), alpha, &frame.bitstream);
+            let what = format!(
+                "a {kind} {}x{} stream on a {width}x{height} canvas",
+                size.0, size.1
+            );
+            let want = EngineError::Decode(format!(
+                "WebP image states {width}x{height} and its {kind} stream codes {}x{}: \
+                 inconsistent image sizes",
+                size.0, size.1
+            ));
+            assert_eq!(
+                crate::engine::decode_image(&bytes).err(),
+                Some(want.clone()),
+                "{what}"
+            );
+            assert_eq!(
+                crate::engine::validate_source_image(&bytes),
+                Err(want),
+                "{what}"
+            );
+            let image_crate = image::load_from_memory_with_format(&bytes, image::ImageFormat::WebP);
+            assert!(image_crate.is_err(), "{what}: the image crate decodes it");
+        }
+    }
+    // The largest size a lossy header can state, on a 40x30
+    // canvas: refused the same way.
+    let bitstream = with_coded_size(&frames[0].bitstream, 16_383, 16_383);
+    let bytes = vp8x_still((40, 30), false, &bitstream);
+    assert_eq!(
+        crate::engine::decode_image(&bytes).err(),
+        Some(EngineError::Decode(
+            "WebP image states 40x30 and its lossy stream codes 16383x16383: \
+             inconsistent image sizes"
+                .to_string()
+        ))
+    );
 }
 
 #[test]

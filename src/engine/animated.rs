@@ -613,27 +613,32 @@ pub(in crate::engine) fn check_webp_first_frame_budget(bytes: &[u8]) -> Result<(
     check_webp_held(&header, header.frames.min(1))
 }
 
-/// Refuse an animated WebP before image-webp decodes its first
-/// `frames` frames when one of them is a lossy frame with an alpha
-/// plane whose stream codes another size than its ANMF header
-/// states (see [`webp_anim::alpha_frame_of_another_size`]):
-/// image-webp would decode it into a buffer of the stated size and
-/// panic. The refusal is the decode error the same disagreement
-/// gets in a lossy frame without alpha. Before the image crate's
-/// frame iterator every frame is checked; before its still
-/// decode, which reads the first frame alone, that frame.
+/// Refuse a WebP before image-webp decodes it when one of the
+/// frames it would decode, the first `frames` of an animation or a
+/// still's image, has a stream that codes another size than the
+/// frame's header states (see [`webp_anim::frame_of_another_size`]).
+/// image-webp refuses such a frame itself when it is lossless or
+/// lossy without alpha, with this error, and panics on some lossy
+/// frames with alpha; each kind is refused here alike. Before the
+/// image crate's frame iterator every frame is checked; before its
+/// still decode, which reads an animation's first frame alone,
+/// that frame.
 pub(crate) fn check_webp_frame_sizes(bytes: &[u8], frames: u32) -> Result<(), EngineError> {
-    match webp_anim::alpha_frame_of_another_size(bytes, frames) {
-        None => Ok(()),
-        Some(frame) => Err(EngineError::Decode(format!(
-            "WebP frame {} states {}x{} and its lossy stream codes {}x{}: inconsistent image sizes",
-            frame.index + 1,
-            frame.stated.0,
-            frame.stated.1,
-            frame.coded.0,
-            frame.coded.1
-        ))),
-    }
+    let Some(frame) = webp_anim::frame_of_another_size(bytes, frames) else {
+        return Ok(());
+    };
+    let which = match frame.frame {
+        Some(index) => format!("frame {}", index + 1),
+        None => "image".to_string(),
+    };
+    let stream = match frame.kind {
+        webp_anim::StreamKind::Lossless => "lossless",
+        webp_anim::StreamKind::Lossy | webp_anim::StreamKind::LossyWithAlpha => "lossy",
+    };
+    let ((w, h), (cw, ch)) = (frame.stated, frame.coded);
+    Err(EngineError::Decode(format!(
+        "WebP {which} states {w}x{h} and its {stream} stream codes {cw}x{ch}: inconsistent image sizes"
+    )))
 }
 
 /// Refuse a decode that keeps `frames` frames of the animated
@@ -785,10 +790,9 @@ impl From<AnimatedFormat> for ImageFormat {
 /// see [`webp_anim`]). The image crate's iterator still takes,
 /// from the start, any file that walk does not handle, so an
 /// unusual or broken file gets the frames or the error it
-/// always got, except one with a lossy frame with alpha whose
-/// stream codes another size than its header states, which
-/// image-webp would panic on and which is refused here instead
-/// (see [`check_webp_frame_sizes`]).
+/// always got, except one with a frame whose stream codes another
+/// size than its header states, which is refused from the headers
+/// before the iterator decodes it (see [`check_webp_frame_sizes`]).
 pub(in crate::engine) fn decode_webp_frames(
     bytes: &[u8],
     deadline: Option<std::time::Instant>,
@@ -805,7 +809,7 @@ pub(in crate::engine) fn decode_webp_frames(
     }
     // The walk hands back every file with a frame whose stream
     // codes another size than its header states; the iterator
-    // must not decode one with alpha.
+    // gets none of them.
     check_webp_frame_sizes(bytes, u32::MAX)?;
     collect_frames(decoder.into_frames(), "WebP", deadline)
 }

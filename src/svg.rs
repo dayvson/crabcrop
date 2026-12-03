@@ -675,11 +675,11 @@ fn nested_cost(text: &str, depth: usize) -> Result<Option<expansion::Cost>, Stri
 /// rasters go to usvg's default handling, and a payload usvg
 /// would parse as a nested SVG is bounded and charged against
 /// `budget` first. A gzip-compressed (svgz) payload is not
-/// parsed at all: usvg inflates it with no size limit. An
-/// animated WebP whose first frame the engine refuses for its
-/// size (`engine::check_webp_frame_sizes`) resolves to nothing,
-/// as a raster that does not decode draws nothing: resvg decodes
-/// that frame with image-webp, which would panic on it.
+/// parsed at all: usvg inflates it with no size limit. A WebP
+/// whose image, or an animation's first frame, the engine refuses
+/// for its size (`engine::check_webp_frame_sizes`) resolves to
+/// nothing, as a raster that does not decode draws nothing: resvg
+/// decodes it with image-webp, which refuses it or panics on it.
 fn nested_svg_resolver(budget: Arc<Mutex<NestedBudget>>) -> usvg::ImageHrefDataResolverFn<'static> {
     let default = usvg::ImageHrefResolver::default_data_resolver();
     Box::new(move |mime, data, options| {

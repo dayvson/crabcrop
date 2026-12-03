@@ -118,8 +118,9 @@ pub fn decode_image(bytes: &[u8]) -> Result<DynamicImage, EngineError> {
             // libwebp's still decode refuses an animated file, which
             // the image crate decodes below to its first frame, onto
             // a canvas of its own: it is charged as a one-frame
-            // animation, and that frame's size is checked as the
-            // frame iterator's are.
+            // animation. The frame the image crate decodes, that one
+            // or the image of a still libwebp refuses, has its size
+            // checked as the frame iterator's frames do.
             check_webp_first_frame_budget(bytes)?;
             check_webp_frame_sizes(bytes, 1)?;
         }
