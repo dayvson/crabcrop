@@ -74,8 +74,9 @@ pub fn extract_source_meta(bytes: &[u8], preserve: bool) -> SourceMeta {
 
 /// Walk JPEG segments up to SOS, collecting the ICC chunks
 /// (reassembled in sequence order) and, when `preserve` is
-/// set, EXIF, XMP, and the Photoshop segment. Fill bytes
-/// ahead of a marker are skipped (issue #855).
+/// set, the first EXIF segment, XMP, and the Photoshop
+/// segment. Fill bytes ahead of a marker are skipped (issue
+/// #855).
 fn extract_jpeg_meta(bytes: &[u8], preserve: bool) -> SourceMeta {
     let mut meta = SourceMeta::default();
     let mut icc_chunks: Vec<(u8, Vec<u8>)> = Vec::new();
@@ -106,7 +107,12 @@ fn extract_jpeg_meta(bytes: &[u8], preserve: bool) -> SourceMeta {
         }
         let payload = &bytes[pos + 4..pos + 2 + len];
         match marker {
-            0xE1 if preserve && payload.starts_with(EXIF_JPEG_HEADER) => {
+            // The first EXIF segment, the one the orientation
+            // is read from (issue #855); later ones are skipped.
+            0xE1 if preserve
+                && meta.exif_tiff.is_none()
+                && payload.starts_with(EXIF_JPEG_HEADER) =>
+            {
                 let mut tiff = payload[EXIF_JPEG_HEADER.len()..].to_vec();
                 sanitize_preserved_exif(&mut tiff);
                 meta.exif_tiff = Some(tiff);
@@ -3161,6 +3167,37 @@ mod tests {
         assert_eq!(meta.photoshop, Some(photoshop));
         // Under strip none of them is read.
         assert_eq!(extract_source_meta(&src, false), SourceMeta::default());
+    }
+
+    #[test]
+    fn the_first_of_two_exif_segments_is_kept() {
+        // Issue #855: the walk kept the last EXIF segment, but
+        // the orientation is read from the first, so the EXIF
+        // copied into the output came from another segment
+        // than the orientation applied to its pixels.
+        let first = oriented_tiff(6, true);
+        let second = oriented_tiff(3, false);
+        assert_ne!(sanitized(&first), sanitized(&second));
+        let src = jpeg_of(&[
+            &exif_segment(&first),
+            &xmp_segment(b"<x:xmpmeta/>"),
+            &exif_segment(&second),
+            SCAN_AND_END,
+        ]);
+        assert_eq!(crate::engine::exif_orientation(&src), Some(6));
+        let meta = extract_source_meta(&src, true);
+        assert_eq!(meta.exif_tiff, Some(sanitized(&first)));
+        assert_eq!(meta.xmp.as_deref(), Some(&b"<x:xmpmeta/>"[..]));
+        // The first one counts whether or not it parses: one
+        // that does not gives no orientation, and it is still
+        // the segment kept, as the orientation read keeps it.
+        let broken = b"II*\0\xff\xff\0\0".to_vec();
+        let src = jpeg_of(&[&exif_segment(&broken), &exif_segment(&second), SCAN_AND_END]);
+        assert_eq!(crate::engine::exif_orientation(&src), None);
+        assert_eq!(
+            extract_source_meta(&src, true).exif_tiff,
+            Some(sanitized(&broken))
+        );
     }
 
     #[test]
