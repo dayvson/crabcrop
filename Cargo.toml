@@ -216,6 +216,13 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "
 # default features for tokio-util, which add one build-time
 # crate, futures-macro, from the same futures release.
 tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
+# The response-header layer (issue #799) is a tower layer
+# written by hand, which needs the two traits by name: axum
+# re-exports neither. Both are already in the tree through
+# axum and hyper-util, at the one release each: they add no
+# crate.
+tower-layer = "0.3"
+tower-service = "0.3"
 
 # Safe process-group signalling for the video encoder's
 # timeout kill (issue #194, audit R2-31): the crate forbids

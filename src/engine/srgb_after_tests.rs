@@ -154,7 +154,7 @@ fn a_reduced_jpeg_decode_converts_after_its_resample() {
     let directives = crate::url::RequestDirectives::analyze(&ops);
     let ctx = ProcessContext::default();
     let source = Engine::sniff_source(&phone).unwrap();
-    let Ok(Decoded::Still(frame, _, Some(reduced), Some(0))) =
+    let Ok(Decoded::Still(frame, _, Some(reduced), None, Some(0))) =
         Engine::decode_source(&source, &ops, &ctx, &directives, false)
     else {
         panic!("not a reduced frame left to the chain to convert");
@@ -307,7 +307,7 @@ fn the_conversion_waits_where_the_rule_says() {
     // `chain::convert_after` on a 120x80 frame, at DPR 1
     // without `no_upscale` unless the case says otherwise.
     let after = |remainder: &str, dpr: f32, no_upscale: bool| {
-        chain::convert_after(&ops_of(remainder), (120, 80), None, dpr, no_upscale)
+        chain::convert_after(&ops_of(remainder), (120, 80), None, None, dpr, no_upscale)
     };
     for (remainder, want) in [
         ("40x0", Some(0)),
@@ -355,7 +355,298 @@ fn the_conversion_waits_where_the_rule_says() {
     };
     let ops = ops_of("100x0");
     assert_eq!(
-        chain::convert_after(&ops, (120, 80), Some(reduced), 1.0, false),
+        chain::convert_after(&ops, (120, 80), None, Some(reduced), 1.0, false),
         Some(0)
     );
+}
+
+/// A Display P3 matrix profile that also carries an A2B0 lookup
+/// table, as calibration tools write them: moxcms converts it
+/// through the table, with its two-buffer transform, where it
+/// converts the plain matrix profiles in place.
+fn p3_with_a_table() -> Vec<u8> {
+    let mut profile = moxcms::ColorProfile::new_display_p3();
+    let xyz = [
+        [0.5151_f64, 0.2920, 0.1571],
+        [0.2412, 0.6922, 0.0666],
+        [0.0, 0.0419, 0.7841],
+    ];
+    let mut corners = Vec::new();
+    for r in [0.0, 1.0] {
+        for g in [0.0, 1.0] {
+            for b in [0.0, 1.0] {
+                for [from_r, from_g, from_b] in xyz {
+                    let value: f64 = r * from_r + g * from_g + b * from_b;
+                    corners.push((value * 32768.0).round() as u16);
+                }
+            }
+        }
+    }
+    profile.lut_a_to_b_perceptual = Some(moxcms::LutWarehouse::Lut(moxcms::LutDataType {
+        num_input_channels: 3,
+        num_output_channels: 3,
+        num_clut_grid_points: 2,
+        matrix: moxcms::Matrix3d::IDENTITY,
+        num_input_table_entries: 2,
+        num_output_table_entries: 2,
+        input_table: moxcms::LutStore::Store16(vec![0, 65535, 0, 65535, 0, 65535]),
+        clut_table: moxcms::LutStore::Store16(corners),
+        output_table: moxcms::LutStore::Store16(vec![0, 65535, 0, 65535, 0, 65535]),
+        lut_type: moxcms::LutType::Lut16,
+    }));
+    profile.encode().unwrap()
+}
+
+#[test]
+fn turning_and_converting_commute() {
+    // A frame decoded at full size reaches the chain as it is
+    // stored, with its EXIF orientation still to apply (issue
+    // #805), so the conversion before the chain now runs on the
+    // stored frame where it ran on the upright one. It maps each
+    // pixel on its own, so the two orders give the same bytes:
+    // checked here, not assumed, since the conversion runs over
+    // the frame as one buffer and a turn moves the pixels to
+    // other places in it. Every orientation, the three layouts
+    // the conversion converts, noise that takes every sample
+    // value, odd sizes, and profiles converted in place and
+    // through a table.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut frames = Vec::new();
+    for (w, h) in [(75, 53), (31, 17)] {
+        let n = (w * h) as usize;
+        let rgb: Vec<u8> = (0..n * 3).map(|_| next() as u8).collect();
+        let rgba: Vec<u8> = (0..n * 4).map(|_| next() as u8).collect();
+        let rgb16: Vec<u16> = (0..n * 3).map(|_| next() as u16).collect();
+        frames.push(DynamicImage::ImageRgb8(
+            image::RgbImage::from_raw(w, h, rgb).unwrap(),
+        ));
+        frames.push(DynamicImage::ImageRgba8(
+            image::RgbaImage::from_raw(w, h, rgba).unwrap(),
+        ));
+        frames.push(DynamicImage::ImageRgb16(
+            image::ImageBuffer::from_raw(w, h, rgb16).unwrap(),
+        ));
+    }
+    for (name, icc) in [
+        ("p3", display_p3()),
+        ("adobe", adobe_rgb()),
+        ("p3 with a table", p3_with_a_table()),
+    ] {
+        for frame in &frames {
+            let case = format!(
+                "{name}, {:?} {}x{}",
+                frame.color(),
+                frame.width(),
+                frame.height()
+            );
+            let converted = crate::color::convert_to_srgb(frame.clone(), &icc);
+            assert!(
+                converted.as_bytes() != frame.as_bytes(),
+                "{case}: nothing converted"
+            );
+            for orientation in 1..=8 {
+                let turned_first = crate::color::convert_to_srgb(
+                    apply_orientation(frame.clone(), orientation),
+                    &icc,
+                );
+                let converted_first = apply_orientation(converted.clone(), orientation);
+                assert_eq!(
+                    (
+                        turned_first.width(),
+                        turned_first.height(),
+                        turned_first.color()
+                    ),
+                    (
+                        converted_first.width(),
+                        converted_first.height(),
+                        converted_first.color()
+                    ),
+                    "{case}, orientation {orientation}"
+                );
+                assert!(
+                    turned_first.as_bytes() == converted_first.as_bytes(),
+                    "{case}, orientation {orientation}: the orders differ"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_rule_sizes_the_frame_upright() {
+    // The chain works out every size on the upright image (issue
+    // #805), so the rule does too: a frame stored 80x120 at
+    // orientations 5 to 8, or 120x80 at 1 to 4, is the 120x80
+    // frame of `the_conversion_waits_where_the_rule_says`, and
+    // the rule answers as it does for that frame.
+    let cases = [
+        "40x0",
+        "0x30",
+        "40x40",
+        "119x80",
+        "fit-in:50x50",
+        "fit-in:50x30:adaptive",
+        "crop:30x30",
+        "crop:60x20:top",
+        "crop:240x10",
+        "crop-rect:10x10:90x70/40x30",
+        "crop-rect:0x0:20x20/40x40",
+        "0x90",
+        "fit-in:130x90",
+        "120x80",
+        "80x120",
+        "200x0",
+        "crop:200x200",
+        "crop:240x120",
+        "pad:60x60",
+        "crop:30x30:smart",
+        "filters:sharpen(1)",
+    ];
+    for remainder in cases {
+        let ops = ops_of(remainder);
+        for (dpr, no_upscale) in [(1.0, false), (1.0, true), (2.0, false), (0.5, true)] {
+            let want = chain::convert_after(&ops, (120, 80), None, None, dpr, no_upscale);
+            for orientation in 1..=8 {
+                let stored = upright((120, 80), orientation);
+                assert_eq!(
+                    chain::convert_after(&ops, stored, Some(orientation), None, dpr, no_upscale),
+                    want,
+                    "{remainder}, orientation {orientation}, dpr {dpr}, no_upscale {no_upscale}"
+                );
+            }
+        }
+    }
+    // Where the stored axes would answer otherwise: on the
+    // upright 120x80 these are enlargements, 135x90 and 130x87,
+    // or held to the frame's own pixels under `no_upscale`; read
+    // on the stored 80x120 as if it stood upright, they would be
+    // shrinks, 60x90 and 60x90.
+    for (remainder, no_upscale) in [("0x90", false), ("fit-in:130x90", false), ("0x90", true)] {
+        let ops = ops_of(remainder);
+        assert_eq!(
+            chain::convert_after(&ops, (80, 120), None, None, 1.0, no_upscale),
+            Some(0),
+            "{remainder} on the stored axes"
+        );
+        for orientation in 5..=8 {
+            assert_eq!(
+                chain::convert_after(&ops, (80, 120), Some(orientation), None, 1.0, no_upscale),
+                None,
+                "{remainder}, orientation {orientation}"
+            );
+        }
+    }
+}
+
+/// `img` as a PNG or a JPEG that carries `icc` and an EXIF
+/// `orientation`, as a phone or an editor writes it.
+fn oriented(img: &DynamicImage, icc: &[u8], orientation: u16, jpeg: bool) -> Vec<u8> {
+    let meta = crate::color::SourceMeta {
+        exif_tiff: Some(super::unturned_tests::orientation_tiff(orientation)),
+        ..Default::default()
+    };
+    if jpeg {
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95)
+            .encode_image(img)
+            .unwrap();
+        crate::color::inject_jpeg(&out, Some(icc), &meta, true)
+    } else {
+        crate::color::inject_png(&png(img), Some(icc), &meta, true)
+    }
+}
+
+/// A render's bytes, output size and source size, with the
+/// frame turned upright before the chain runs (`turn_first`, as
+/// every render did before issue #805) or as the chain takes it.
+fn answer(bytes: &[u8], remainder: &str, turn_first: bool) -> (Vec<u8>, (u32, u32), (u32, u32)) {
+    TURN_FIRST.set(turn_first);
+    let out = Engine.process(bytes, &ops_of(remainder));
+    TURN_FIRST.set(false);
+    let out = out.unwrap_or_else(|e| panic!("{remainder}: {e:?}"));
+    (
+        out.bytes,
+        (out.width, out.height),
+        (out.source_width, out.source_height),
+    )
+}
+
+#[test]
+fn an_oriented_source_converts_where_its_upright_image_would() {
+    // A P3 source stored turned, with the EXIF orientation that
+    // turns it upright, at every orientation. Its render is the
+    // one the chain makes when it turns the frame upright before
+    // its first operation, wherever the chain turns it and
+    // wherever the conversion runs; and a PNG's, losslessly
+    // stored, is byte for byte the render of the upright image
+    // without an orientation, so its conversion waits exactly
+    // where the upright image's does. JPEG sources cover the
+    // full-size decode and, through `40x0` and `crop:30x30`, the
+    // reduced one, which the decode turns.
+    let upright_img = picture(120, 80);
+    let icc = display_p3();
+    // (remainder, whether the conversion waits for the first
+    // resample of the upright 120x80).
+    let cases = [
+        ("40x0", true),
+        ("0x30", true),
+        ("40x40", true),
+        ("fit-in:50x50", true),
+        ("fit-in:50x30:adaptive", true),
+        ("crop:30x30", true),
+        ("crop:60x20:top", true),
+        ("crop-rect:10x10:90x70/40x30", true),
+        ("40x0/filters:sharpen(1)", true),
+        // Enlargements of the upright image that the stored
+        // 80x120 axes would have taken for shrinks.
+        ("0x90", false),
+        ("fit-in:130x90", false),
+        ("200x0", false),
+        ("pad:60x60", false),
+        ("crop:30x30:smart", false),
+        ("filters:format(png)", false),
+    ];
+    let mut unturned = 0;
+    for orientation in 1..=8_u16 {
+        let o = u32::from(orientation);
+        // The stored frame the orientation turns upright: 6 and
+        // 8 undo each other, and every other turn undoes itself.
+        let undo = match o {
+            6 => 8,
+            8 => 6,
+            o => o,
+        };
+        let stored = apply_orientation(upright_img.clone(), undo);
+        assert!(apply_orientation(stored.clone(), o).as_bytes() == upright_img.as_bytes());
+        for jpeg in [false, true] {
+            let source = oriented(&stored, &icc, orientation, jpeg);
+            for (remainder, waits) in cases {
+                let case = format!("jpeg {jpeg}, orientation {orientation}, {remainder}");
+                let turned = answer(&source, remainder, true);
+                let before = UNTURNED_READS.get();
+                let ours = answer(&source, remainder, false);
+                unturned += usize::from(UNTURNED_READS.get() > before);
+                assert_eq!((ours.1, ours.2), (turned.1, turned.2), "{case}");
+                assert!(ours.0 == turned.0, "{case}: not the turned frame's render");
+                if jpeg {
+                    continue;
+                }
+                let plain = answer(&tagged(&upright_img, &icc), remainder, false);
+                assert_eq!((ours.1, ours.2), (plain.1, plain.2), "{case}");
+                assert!(ours.0 == plain.0, "{case}: not the upright image's render");
+                let first = converted_first(&upright_img, &icc, remainder);
+                assert_eq!(ours.0 == first.bytes, !waits, "{case}: the wrong order");
+            }
+        }
+    }
+    // The stored frame was read by the first resample, with the
+    // conversion after it, on most of the orientations and cases
+    // that turn it.
+    assert!(unturned > 50, "{unturned} renders read the frame unturned");
 }

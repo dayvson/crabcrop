@@ -266,24 +266,37 @@ fn sizes(answer: &Answer) -> Result<(Sizes, ImageFormat), String> {
 }
 
 /// The decode stage as a render runs it: the frame the chain
-/// starts from, and the full size it stands for when the
-/// frame is a reduced one.
+/// starts from, turned upright, and the full size it stands for
+/// when the frame is a reduced one.
 fn decode_stage(
     bytes: &[u8],
     ops: &[Operation],
     ctx: &ProcessContext<'_>,
 ) -> Result<(DynamicImage, Option<Reduced>), EngineError> {
-    decoded(bytes, ops, ctx).map(|(img, reduced, _)| (img, reduced))
+    let (img, reduced, orientation, _) = decoded(bytes, ops, ctx)?;
+    match orientation {
+        Some(orientation) => Ok((crate::engine::apply_orientation(img, orientation), reduced)),
+        None => Ok((img, reduced)),
+    }
 }
 
-/// What [`decoded`] hands back: the frame, the full size a
-/// reduced frame stands for, and the conversion to sRGB the
-/// decode stage leaves to the chain (issue #813), as the
-/// operation it follows and the source's profile.
-type Decode = (DynamicImage, Option<Reduced>, Option<(usize, Vec<u8>)>);
+/// What [`decoded`] hands back: the frame as the decode hands
+/// it on, the full size a reduced frame stands for, the EXIF
+/// orientation a frame decoded at full size still has to apply
+/// (issue #805), and the conversion to sRGB the decode stage
+/// leaves to the chain (issue #813), as the operation it
+/// follows and the source's profile.
+type Decode = (
+    DynamicImage,
+    Option<Reduced>,
+    Option<u32>,
+    Option<(usize, Vec<u8>)>,
+);
 
-/// [`decode_stage`], with the conversion to sRGB it leaves to
-/// the chain.
+/// [`decode_stage`] as the decode hands it on: a frame decoded
+/// at full size comes as it is stored, with the EXIF
+/// orientation still to apply, and with the conversion to sRGB
+/// the decode stage leaves to the chain.
 fn decoded(
     bytes: &[u8],
     ops: &[Operation],
@@ -292,7 +305,9 @@ fn decoded(
     let directives = RequestDirectives::analyze(ops);
     let source = Engine::sniff_source(bytes)?;
     match Engine::decode_source(&source, ops, ctx, &directives, false)? {
-        Decoded::Still(img, meta, reduced, after) => Ok((img, reduced, after.zip(meta.icc))),
+        Decoded::Still(img, meta, reduced, orientation, after) => {
+            Ok((img, reduced, orientation, after.zip(meta.icc)))
+        }
         Decoded::Rendered(_) => panic!("a still source rendered as an animation"),
     }
 }
@@ -301,12 +316,20 @@ fn decoded(
 /// get, and the source size the render reports.
 fn chain(bytes: &[u8], ops: &[Operation]) -> Result<(DynamicImage, (u32, u32)), EngineError> {
     let ctx = ProcessContext::default();
-    let (img, reduced, srgb_after) = decoded(bytes, ops, &ctx)?;
+    let (img, reduced, orientation, srgb_after) = decoded(bytes, ops, &ctx)?;
     let srgb_after = srgb_after
         .as_ref()
         .map(|(after, icc)| (*after, icc.as_slice()));
     let directives = RequestDirectives::analyze(ops);
-    let (outcome, source) = Engine::still_chain(img, reduced, srgb_after, ops, &ctx, &directives)?;
+    let (outcome, source) = Engine::still_chain(
+        img,
+        reduced,
+        orientation,
+        srgb_after,
+        ops,
+        &ctx,
+        &directives,
+    )?;
     Ok((outcome.img, source))
 }
 
@@ -340,7 +363,7 @@ impl Source {
         [
             sizes(chain(&self.bytes, ops)),
             sizes(
-                Engine::still_chain(self.full.clone(), None, None, ops, &ctx, &directives)
+                Engine::still_chain(self.full.clone(), None, None, None, ops, &ctx, &directives)
                     .map(|(outcome, source)| (outcome.img, source)),
             ),
         ]
@@ -1874,7 +1897,7 @@ fn a_passed_deadline_stops_the_request_before_a_second_decode() {
     let sniffed = Engine::sniff_source(&source).unwrap();
     assert!(matches!(
         Engine::decode_source(&sniffed, &ops, &ctx, &directives, false),
-        Ok(Decoded::Still(_, _, Some(reduced), _)) if reduced.full == (240, 160)
+        Ok(Decoded::Still(_, _, Some(reduced), _, _)) if reduced.full == (240, 160)
     ));
 }
 

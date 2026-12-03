@@ -2,7 +2,10 @@
 //! crate under a recording allocator. EXIF orientations 5 and
 //! 7 turn the decoded frame and mirror the turned frame where
 //! it is, so they hold two frames at most, as 6 and 8 do,
-//! where mirroring into a frame of its own held three. And the
+//! where mirroring into a frame of its own held three. A chain
+//! whose first operation resamples the frame reads it as it is
+//! stored and turns nothing that size (issue #805), so the
+//! tests of the turn itself start with a crop-rect. And the
 //! libwebp walk over an animated WebP hands its canvas itself
 //! to the last frame instead of a copy of it, so a one-frame
 //! animation holds one canvas on the heap, where it held two
@@ -124,19 +127,25 @@ fn png_with_orientation(width: u32, height: u32, orientation: u16) -> Vec<u8> {
     [&png[..after_ihdr], &chunk, &png[after_ihdr..]].concat()
 }
 
+/// A chain whose first operation turns the frame upright before
+/// it runs: a crop-rect, which cuts a 64x64 corner of the
+/// upright image.
+const TURN_FIRST: &str = "crop-rect:0x0:64x64/filters:format(png)";
+
 #[test]
 fn exif_orientations_5_and_7_hold_no_more_than_6_and_8() {
     // A 1600x1000 RGB frame, 4.8 MB: past the size where the
     // turns take the fast permutations. Every render decodes
-    // the frame, turns it upright and shrinks it to 64 wide, so
-    // what differs between two of them is the orientation step.
+    // the frame, turns it upright and cuts a 64x64 corner from
+    // it, so what differs between two of them is the
+    // orientation step.
     // A turn needs a second frame; 5 and 7 then mirror, and a
     // mirror into a frame of its own held a third.
     let (width, height) = (1600, 1000);
     let frame = (width * height * 3) as usize;
     let held = |orientation| {
         let png = png_with_orientation(width, height, orientation);
-        render_peak(&png, "a.png", "64x0/filters:format(png)")
+        render_peak(&png, "a.png", TURN_FIRST)
     };
     let (upright, five, six, seven, eight) = (held(1), held(5), held(6), held(7), held(8));
     // Visible under `--nocapture`; captured in the gate.
@@ -154,6 +163,104 @@ fn exif_orientations_5_and_7_hold_no_more_than_6_and_8() {
             mirrored <= turned + frame / 4,
             "orientations {values} held {mirrored} and {turned} bytes, for a frame of {frame}"
         );
+    }
+}
+
+/// EXIF orientation 4 swaps the rows of the decoded frame where
+/// they are, at any size, and 2 and 3 mirror or turn a frame
+/// under four million bytes where it is (issue #809): each
+/// holds the one frame orientation 1 holds, where a copy into a
+/// frame of its own held two. Orientations 2 and 3 on a larger
+/// frame still copy it, in bands over threads.
+#[test]
+fn mirrors_and_half_turns_hold_one_frame() {
+    let held = |(width, height): (u32, u32), orientation| {
+        let png = png_with_orientation(width, height, orientation);
+        render_peak(&png, "a.png", TURN_FIRST)
+    };
+    // 1600x1000 RGB, 4.8 MB, past the gate; 1000x800, 2.4 MB,
+    // under it.
+    for (size, in_place) in [((1600, 1000), &[4][..]), ((1000, 800), &[2, 3, 4][..])] {
+        let frame = (size.0 * size.1 * 3) as usize;
+        let upright = held(size, 1);
+        let peaks: Vec<_> = (2..=4).map(|orientation| held(size, orientation)).collect();
+        // Visible under `--nocapture`; captured in the gate.
+        eprintln!("orientation peaks for a {frame} byte frame: 1 {upright}, 2 to 4 {peaks:?}");
+        for (orientation, peak) in (2..=4).zip(peaks) {
+            if in_place.contains(&orientation) {
+                assert!(
+                    peak <= upright + frame / 4,
+                    "orientation {orientation} held {peak} bytes, orientation 1 {upright}, \
+                     for a frame of {frame}"
+                );
+            } else {
+                assert!(
+                    peak >= upright + frame / 2,
+                    "orientation {orientation} held {peak} bytes, orientation 1 {upright}: \
+                     the copy made no frame?"
+                );
+            }
+        }
+    }
+}
+
+/// A chain whose first operation is a resize reads the frame as
+/// it is stored and makes the upright frame's bytes from it
+/// (issue #805): every EXIF orientation holds the one frame
+/// orientation 1 holds, where a quarter turn or a half turn
+/// ahead of the resize held two.
+#[test]
+fn a_first_resize_holds_one_frame_at_every_orientation() {
+    let (width, height) = (1600, 1000);
+    let frame = (width * height * 3) as usize;
+    let held = |orientation| {
+        let png = png_with_orientation(width, height, orientation);
+        render_peak(&png, "a.png", "64x0/filters:format(png)")
+    };
+    let upright = held(1);
+    let peaks: Vec<_> = (2..=8).map(held).collect();
+    // Visible under `--nocapture`; captured in the gate.
+    eprintln!("first-resize peaks for a {frame} byte frame: 1 {upright}, 2 to 8 {peaks:?}");
+    for (orientation, peak) in (2..=8).zip(peaks) {
+        assert!(
+            peak <= upright + frame / 4,
+            "orientation {orientation} held {peak} bytes, orientation 1 {upright}, \
+             for a frame of {frame}"
+        );
+    }
+}
+
+/// A first resize that enlarges the image along its upright rows
+/// holds no more at any EXIF orientation than upright: a quarter
+/// turn turns the frame first there, since transposing the
+/// enlarged result beside the stored frame held more than the
+/// turn (issue #805); and a resize that keeps one side holds the
+/// result alone beside the frame, with no intermediate. The
+/// frame is square, so every orientation makes the same image.
+#[test]
+fn a_first_enlargement_holds_no_more_than_upright() {
+    let (side, frame) = (400, 400 * 400 * 3);
+    for remainder in [
+        "800x0/filters:format(jpeg)",
+        "crop:800x800/filters:format(jpeg)",
+        "400x800/filters:format(jpeg)",
+        "800x400/filters:format(jpeg)",
+    ] {
+        let held = |orientation| {
+            let png = png_with_orientation(side, side, orientation);
+            render_peak(&png, "a.png", remainder)
+        };
+        let upright = held(1);
+        let peaks: Vec<_> = (2..=8).map(held).collect();
+        // Visible under `--nocapture`; captured in the gate.
+        eprintln!("{remainder} peaks for a {frame} byte frame: 1 {upright}, 2 to 8 {peaks:?}");
+        for (orientation, peak) in (2..=8).zip(peaks) {
+            assert!(
+                peak <= upright + frame / 4,
+                "{remainder}: orientation {orientation} held {peak} bytes, orientation 1 \
+                 {upright}, for a frame of {frame}"
+            );
+        }
     }
 }
 

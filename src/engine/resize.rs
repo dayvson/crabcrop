@@ -10,7 +10,7 @@
 use image::DynamicImage;
 
 use super::limits::{check_output_bytes, check_output_size};
-use super::{EngineError, Window, jpeg_scaled};
+use super::{EngineError, Window, apply_orientation, jpeg_scaled};
 use crate::url::{Dimension, ImageSize, PadFill};
 
 #[cfg(doc)]
@@ -114,6 +114,29 @@ pub(in crate::engine) enum SourceWindow {
         reduced: jpeg_scaled::Reduced,
         window: Window,
     },
+    /// All of a frame in its stored orientation, which this EXIF
+    /// orientation turns upright (issue #805). The size resolves
+    /// and is checked against the upright dimensions, and the
+    /// resample reads the stored frame where the upright one
+    /// would be read (see [`resize_lanczos3_unturned`]): the same
+    /// bytes, without turning the frame first.
+    Unturned(u32),
+    /// An aspect crop's window, in the upright image's
+    /// coordinates, on a frame in its stored orientation (issue
+    /// #805): what [`SourceWindow::Cut`] makes of the upright
+    /// frame, read from the stored one.
+    UnturnedCut(u32, Window),
+}
+
+/// The dimensions of a `width` by `height` frame once the EXIF
+/// `orientation` turns it upright: swapped for the quarter
+/// turns, 5 to 8.
+pub(in crate::engine) fn upright((width, height): (u32, u32), orientation: u32) -> (u32, u32) {
+    if matches!(orientation, 5..=8) {
+        (height, width)
+    } else {
+        (width, height)
+    }
 }
 
 /// [`apply_size`] for the crop+resize fusion (issue #287):
@@ -222,16 +245,22 @@ pub(in crate::engine) fn apply_size_windowed(
             window,
             (img.width(), img.height()),
         )),
+        SourceWindow::UnturnedCut(orientation, window) => SourceWindow::UnturnedCut(
+            orientation,
+            crate::crop::clamp_window(window, upright((img.width(), img.height()), orientation)),
+        ),
         other => other,
     };
     let (sw, sh) = match window {
         SourceWindow::Fused((_, _, w, h))
         | SourceWindow::Cut((_, _, w, h))
+        | SourceWindow::UnturnedCut(_, (_, _, w, h))
         | SourceWindow::ReducedCrop {
             window: (_, _, w, h),
             ..
         } => (w, h),
         SourceWindow::Reduced(reduced) => reduced.full,
+        SourceWindow::Unturned(orientation) => upright((img.width(), img.height()), orientation),
         SourceWindow::Whole => (img.width(), img.height()),
     };
     let (w, h) = resize_target(size, dpr, (sw, sh), cap);
@@ -257,9 +286,21 @@ pub(in crate::engine) fn apply_size_windowed(
         SourceWindow::Fused((x, y, ww, wh)) if unchanged => img.crop_imm(x, y, ww, wh),
         SourceWindow::Cut(window) if unchanged => crate::crop::cut(&img, window),
         SourceWindow::Whole if unchanged => img,
+        // Nothing to resample: the frame is turned upright, as
+        // the decode stage turned it before issue #805.
+        SourceWindow::Unturned(orientation) if unchanged => apply_orientation(img, orientation),
+        SourceWindow::UnturnedCut(orientation, window) if unchanged => {
+            crate::crop::cut(&apply_orientation(img, orientation), window)
+        }
         SourceWindow::Fused(window) => resize_lanczos3_cropped_owned(img, window, w, h),
         SourceWindow::Cut(window) => resize_lanczos3_cut(img, window, w, h),
         SourceWindow::Whole => resize_lanczos3_owned(img, w, h),
+        SourceWindow::Unturned(orientation) => {
+            resize_lanczos3_unturned(img, orientation, None, w, h)
+        }
+        SourceWindow::UnturnedCut(orientation, window) => {
+            resize_lanczos3_unturned(img, orientation, Some(window), w, h)
+        }
     };
     Ok(flipped(img, size))
 }
@@ -289,10 +330,10 @@ pub(in crate::engine) fn apply_size_lent(
 /// `img` mirrored on the axes `size` flips.
 fn flipped(mut img: DynamicImage, size: &ImageSize) -> DynamicImage {
     if size.flip_horizontal {
-        img = crate::filters::fliph_fast(&img);
+        img = crate::filters::fliph_fast(img);
     }
     if size.flip_vertical {
-        img = crate::filters::flipv_fast(&img);
+        img = crate::filters::flipv_fast(img);
     }
     img
 }
@@ -545,6 +586,10 @@ thread_local! {
     /// where they sit on this thread, so a test can see which
     /// premultiplies run and how much of a frame each covers.
     pub(in crate::engine) static PREMULTIPLIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many resizes have read a frame in its stored
+    /// orientation on this thread (issue #805), so a test can
+    /// see that a resize took that path.
+    pub(in crate::engine) static UNTURNED_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A blank destination image of `img`'s own variant at
@@ -858,6 +903,231 @@ fn resize_lanczos3_reduced(
     }
 }
 
+/// [`resize_lanczos3_owned`] of the frame the EXIF `orientation`
+/// turns `img` upright into, or with `window` (in that upright
+/// frame's coordinates and inside it) [`resize_lanczos3_cut`] of
+/// it, read from `img` as it is stored (issue #805): byte for
+/// byte the same, without the turn.
+///
+/// The backend resamples an 8-bit frame down its columns first,
+/// then along its rows, and each pass is a sum of the same
+/// integers whichever axis it runs on. So the two passes run on
+/// the stored frame in the order the upright one would take
+/// them (see [`resample_unturned`]), and only the result, at the
+/// target size, is turned. A 16-bit or float frame, whose passes
+/// the backend runs the other way round, a size that needs no
+/// resample, a size whose read would hold more than the turn
+/// (see [`unturned_holds_less`]), and a backend refusal, which
+/// no input reaches, turn the frame upright first, as the
+/// decode stage did before.
+pub(in crate::engine) fn resize_lanczos3_unturned(
+    mut img: DynamicImage,
+    orientation: u32,
+    window: Option<Window>,
+    w: u32,
+    h: u32,
+) -> DynamicImage {
+    let (uw, uh) = upright((img.width(), img.height()), orientation);
+    let part = window.unwrap_or((0, 0, uw, uh));
+    if let Some(resized) = resample_unturned(&mut img, orientation, part, w, h) {
+        return resized;
+    }
+    let img = apply_orientation(img, orientation);
+    match window {
+        Some(window) => resize_lanczos3_cut(img, window, w, h),
+        None => resize_lanczos3_owned(img, w, h),
+    }
+}
+
+/// The `(x, y, ww, wh)` window of the upright frame resampled to
+/// (w, h), read from `img`, an 8-bit frame the EXIF
+/// `orientation` (2 to 8) turns upright; `None`, with `img` as it
+/// came, for another layout or orientation, a window outside the
+/// upright frame, a size that needs no resample, and a size
+/// [`unturned_holds_less`] turns the frame first for.
+///
+/// The upright resample is the backend's: its pass down the
+/// window's columns to `h` rows, then its pass along the rows to
+/// `w`, each weighted for the window as an image of its own. Here
+/// the first pass reads the window's columns where the stored
+/// frame keeps them, along its columns for 2 to 4 and along its
+/// rows for 5 to 8, through a view of the part of the frame the
+/// window covers. Where the upright frame reads that axis in the
+/// other direction (3, 4, 7 and 8), the part is mirrored where it
+/// sits first. The second pass then reads the small intermediate
+/// along the upright rows, mirrored first where they run the
+/// other way (2, 3, 6 and 7), and for 5 to 8 the result is
+/// transposed into the upright layout. Each pass is the backend's
+/// own with one axis kept: the same weights at the same places,
+/// a sum of the same integers, so every byte is the upright
+/// path's. A frame with alpha has the part premultiplied where it
+/// sits first, and the result divided, the backend's own three
+/// alpha steps (see [`resample_premultiplying`]).
+///
+/// The frame is left mirrored and premultiplied where it was
+/// read: the caller hands it over, and nothing reads it after.
+/// Should the backend refuse a pass all the same, the part is
+/// put back, divided back to within the premultiply's rounding,
+/// and `None` lets the caller turn the frame and take its plain
+/// path; a test forces that branch.
+fn resample_unturned(
+    img: &mut DynamicImage,
+    orientation: u32,
+    (x, y, ww, wh): Window,
+    w: u32,
+    h: u32,
+) -> Option<DynamicImage> {
+    use fast_image_resize::images::{CroppedImage, CroppedImageMut};
+    let eight_bit = matches!(
+        img,
+        DynamicImage::ImageLuma8(_)
+            | DynamicImage::ImageLumaA8(_)
+            | DynamicImage::ImageRgb8(_)
+            | DynamicImage::ImageRgba8(_)
+    );
+    let (sw, sh) = (img.width(), img.height());
+    let (uw, uh) = upright((sw, sh), orientation);
+    let inside = u64::from(x) + u64::from(ww) <= u64::from(uw)
+        && u64::from(y) + u64::from(wh) <= u64::from(uh);
+    if !eight_bit
+        || !inside
+        || [ww, wh, w, h].contains(&0)
+        || (ww, wh) == (w, h)
+        || !unturned_holds_less(orientation, (sw, sh), (ww, wh), (w, h))
+    {
+        return None;
+    }
+    // The part of the stored frame the window covers, and the
+    // mirrors that make its first axis run as the upright one.
+    let (part, mirror_part, mirror_between) = match orientation {
+        2 => ((sw - x - ww, y, ww, wh), None, Some(true)),
+        3 => ((sw - x - ww, sh - y - wh, ww, wh), Some(false), Some(true)),
+        4 => ((x, sh - y - wh, ww, wh), Some(false), None),
+        5 => ((y, x, wh, ww), None, None),
+        6 => ((y, sh - x - ww, wh, ww), None, Some(false)),
+        7 => ((sw - y - wh, sh - x - ww, wh, ww), Some(true), Some(false)),
+        8 => ((sw - y - wh, x, wh, ww), Some(true), None),
+        _ => return None,
+    };
+    if let Some(across) = mirror_part
+        && !crate::filters::mirror_part(img, part, across)
+    {
+        return None;
+    }
+    let mul_div = fast_image_resize::MulDiv::new();
+    let alpha = img.color().has_alpha();
+    let (px, py, pw, ph) = part;
+    let premultiplied = alpha
+        && CroppedImageMut::new(img, px, py, pw, ph)
+            .is_ok_and(|mut view| mul_div.multiply_alpha_inplace(&mut view).is_ok());
+    #[cfg(test)]
+    if premultiplied {
+        PREMULTIPLIED.set(PREMULTIPLIED.get() + u64::from(pw) * u64::from(ph));
+    }
+    let resampled = if alpha == premultiplied {
+        CroppedImage::new(&*img, px, py, pw, ph)
+            .ok()
+            .and_then(|view| two_passes(&view, img, orientation >= 5, mirror_between, (w, h)))
+    } else {
+        None
+    };
+    #[cfg(test)]
+    if resampled.is_some() {
+        UNTURNED_READS.set(UNTURNED_READS.get() + 1);
+    }
+    if resampled.is_none() {
+        if premultiplied && let Ok(mut view) = CroppedImageMut::new(img, px, py, pw, ph) {
+            let _ = mul_div.divide_alpha_inplace(&mut view);
+        }
+        if let Some(across) = mirror_part {
+            crate::filters::mirror_part(img, part, across);
+        }
+    }
+    resampled
+}
+
+/// Whether [`resample_unturned`] takes a `ww` x `wh` window of
+/// the upright frame to `w` x `h`: only where reading the
+/// `sw` x `sh` stored frame holds no more than turning it
+/// upright first and resampling that, as the decode stage did
+/// before issue #805. Counted in pixels, beside the stored
+/// frame, which both hold throughout:
+///
+/// - The read holds its intermediate, `ww` x `h`, and its result,
+///   `w` x `h`; for 5 to 8, then the result and its transpose.
+/// - The turn holds a second frame for 5 to 8 (and for 2 and 3
+///   past the band size); then the backend holds its result and,
+///   when both sides change, the same intermediate.
+///
+/// So a size that keeps one side of the window, which the
+/// backend resamples in one pass with no intermediate, turns the
+/// frame first. So does a quarter turn's enlargement along the
+/// upright rows (`w` past `ww`) whose result passes half the
+/// stored frame: the result and its transpose then hold more
+/// than the turn's second frame, and more than the intermediate
+/// and the result of resampling the turned frame.
+pub(in crate::engine) fn unturned_holds_less(
+    orientation: u32,
+    (sw, sh): (u32, u32),
+    (ww, wh): (u32, u32),
+    (w, h): (u32, u32),
+) -> bool {
+    let (target, stored) = (
+        u128::from(w) * u128::from(h),
+        u128::from(sw) * u128::from(sh),
+    );
+    let widened = orientation >= 5 && w > ww && 2 * target > stored;
+    w != ww && h != wh && !widened
+}
+
+/// The two passes of [`resample_unturned`] over `view`, the part
+/// of `frame` (premultiplied already, where it has alpha) that
+/// the window covers: the first pass across the window's
+/// columns, which run along the view's rows when the turn
+/// `swaps` the axes and down its columns otherwise, the mirror
+/// `mirror_between` of the intermediate, the second pass, the
+/// divide, and the transpose into the upright layout when the
+/// turn swaps the axes. `None` when the backend refuses a step.
+fn two_passes<V: fast_image_resize::IntoImageView>(
+    view: &V,
+    frame: &DynamicImage,
+    swaps: bool,
+    mirror_between: Option<bool>,
+    (w, h): (u32, u32),
+) -> Option<DynamicImage> {
+    // `h` samples for each of the window's columns, laid out as
+    // the stored frame lays them.
+    let columns = if swaps { view.height() } else { view.width() };
+    let (fw, fh) = if swaps { (h, columns) } else { (columns, h) };
+    let mut first = blank_like(frame, fw, fh)?;
+    if !convolve_lanczos3(view, &mut first, None) {
+        return None;
+    }
+    if let Some(across) = mirror_between
+        && !crate::filters::mirror_part(&mut first, (0, 0, fw, fh), across)
+    {
+        return None;
+    }
+    let (ow, oh) = if swaps { (h, w) } else { (w, h) };
+    let mut out = blank_like(&first, ow, oh)?;
+    if !convolve_lanczos3(&first, &mut out, None) {
+        return None;
+    }
+    drop(first);
+    if frame.color().has_alpha()
+        && fast_image_resize::MulDiv::new()
+            .divide_alpha_inplace(&mut out)
+            .is_err()
+    {
+        return None;
+    }
+    Some(if swaps {
+        crate::filters::transpose_fast(out)
+    } else {
+        out
+    })
+}
+
 /// Pad `img` to exactly `target_w` x `target_h`: fit the image
 /// inside the box (the fit-in rules, `no_upscale` cap included),
 /// center it, and fill the rest of the canvas: a solid color
@@ -876,6 +1146,61 @@ pub(in crate::engine) fn apply_pad(
     cap: Option<(u32, u32)>,
     deadline: Option<std::time::Instant>,
 ) -> Result<(DynamicImage, Window), EngineError> {
+    pad(
+        img,
+        None,
+        (target_w, target_h),
+        fill,
+        directive_fill,
+        cap,
+        deadline,
+    )
+}
+
+/// [`apply_pad`] of a frame in its stored orientation, which the
+/// EXIF `orientation` turns upright (issue #805): with a solid
+/// fill, the fit reads the stored frame (see
+/// [`apply_fit_in_unturned`]). A blurred fill scales the frame
+/// itself for its bars, so the frame is turned upright first, as
+/// the decode stage turned it before, and so is a canvas with a
+/// zero side, which hands on the frame as it is.
+pub(in crate::engine) fn apply_pad_unturned(
+    img: DynamicImage,
+    orientation: u32,
+    canvas: (u32, u32),
+    fill: PadFill,
+    directive_fill: Option<[u8; 3]>,
+    cap: Option<(u32, u32)>,
+    deadline: Option<std::time::Instant>,
+) -> Result<(DynamicImage, Window), EngineError> {
+    let (img, orientation) = if fill == PadFill::Blur || canvas.0 == 0 || canvas.1 == 0 {
+        (apply_orientation(img, orientation), None)
+    } else {
+        (img, Some(orientation))
+    };
+    pad(
+        img,
+        orientation,
+        canvas,
+        fill,
+        directive_fill,
+        cap,
+        deadline,
+    )
+}
+
+/// [`apply_pad`] of `img` as the EXIF `orientation`, when there
+/// is one, turns it upright; [`apply_pad_unturned`] passes one
+/// only for a solid fill on a canvas with no zero side.
+fn pad(
+    img: DynamicImage,
+    orientation: Option<u32>,
+    (target_w, target_h): (u32, u32),
+    fill: PadFill,
+    directive_fill: Option<[u8; 3]>,
+    cap: Option<(u32, u32)>,
+    deadline: Option<std::time::Instant>,
+) -> Result<(DynamicImage, Window), EngineError> {
     /// What fills the canvas around the fitted image.
     enum Backdrop {
         Solid([u8; 3]),
@@ -886,7 +1211,8 @@ pub(in crate::engine) fn apply_pad(
         let whole = (0, 0, img.width(), img.height());
         return Ok((img, whole));
     }
-    check_output_size(target_w, target_h, (img.width(), img.height()))?;
+    let dims = upright((img.width(), img.height()), orientation.unwrap_or(1));
+    check_output_size(target_w, target_h, dims)?;
     let canvas = ImageSize {
         width: Dimension::Pixels(target_w),
         height: Dimension::Pixels(target_h),
@@ -903,7 +1229,6 @@ pub(in crate::engine) fn apply_pad(
     // here, before the pad allocates anything (issue #784). Pad
     // never adapts: the canvas is the explicit box, so the fit
     // inside it uses the box as written.
-    let dims = (img.width(), img.height());
     let fit = fit_in_target(&canvas, false, cap, 1.0, dims, img.color())?.unwrap_or(dims);
     if fill == PadFill::Blur
         && fit != (target_w, target_h)
@@ -920,7 +1245,7 @@ pub(in crate::engine) fn apply_pad(
         // the fit, so only it keeps a copy (issue #656).
         PadFill::Blur => Backdrop::Blurred(img.clone()),
     };
-    let fitted = apply_fit_in(img, &canvas, false, cap, 1.0)?;
+    let fitted = fit_in(img, orientation, &canvas, false, cap, 1.0)?;
     if fitted.width() == target_w && fitted.height() == target_h {
         return Ok((fitted, (0, 0, target_w, target_h)));
     }
@@ -1042,11 +1367,46 @@ pub(in crate::engine) fn apply_fit_in(
     cap: Option<(u32, u32)>,
     dpr: f32,
 ) -> Result<DynamicImage, EngineError> {
-    let dims = (img.width(), img.height());
-    match fit_in_target(size, adaptive, cap, dpr, dims, img.color())? {
-        Some((w, h)) if (w, h) != dims => Ok(resize_lanczos3_owned(img, w, h)),
-        _ => Ok(img),
-    }
+    fit_in(img, None, size, adaptive, cap, dpr)
+}
+
+/// [`apply_fit_in`] of a frame in its stored orientation, which
+/// the EXIF `orientation` turns upright (issue #805): the fit
+/// works out its target from the upright dimensions and reads
+/// the stored frame (see [`resize_lanczos3_unturned`]), and a
+/// fit that leaves the image at its size hands on the frame
+/// turned upright.
+pub(in crate::engine) fn apply_fit_in_unturned(
+    img: DynamicImage,
+    orientation: u32,
+    size: &ImageSize,
+    adaptive: bool,
+    cap: Option<(u32, u32)>,
+    dpr: f32,
+) -> Result<DynamicImage, EngineError> {
+    fit_in(img, Some(orientation), size, adaptive, cap, dpr)
+}
+
+/// [`apply_fit_in`] of `img` as the EXIF `orientation`, when
+/// there is one, turns it upright.
+fn fit_in(
+    img: DynamicImage,
+    orientation: Option<u32>,
+    size: &ImageSize,
+    adaptive: bool,
+    cap: Option<(u32, u32)>,
+    dpr: f32,
+) -> Result<DynamicImage, EngineError> {
+    let dims = upright((img.width(), img.height()), orientation.unwrap_or(1));
+    let target = fit_in_target(size, adaptive, cap, dpr, dims, img.color())?;
+    Ok(match (target, orientation) {
+        (Some((w, h)), Some(orientation)) if (w, h) != dims => {
+            resize_lanczos3_unturned(img, orientation, None, w, h)
+        }
+        (Some((w, h)), None) if (w, h) != dims => resize_lanczos3_owned(img, w, h),
+        (_, Some(orientation)) => apply_orientation(img, orientation),
+        (_, None) => img,
+    })
 }
 
 /// [`apply_fit_in`] of a frame lent for the resize (issue

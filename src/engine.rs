@@ -50,10 +50,11 @@ pub(in crate::engine) use decode::{
 mod resize;
 #[cfg(test)]
 pub(in crate::engine) use resize::{
-    CONVOLVE_REFUSES, ChangingRows, PREMULTIPLIED, SourceWindow, apply_fit_in, apply_pad,
-    apply_size, apply_size_windowed, fit_in_box, kernel_span, place_on, resize_lanczos3,
+    CONVOLVE_REFUSES, ChangingRows, PREMULTIPLIED, SourceWindow, UNTURNED_READS, apply_fit_in,
+    apply_pad, apply_size, apply_size_windowed, fit_in_box, kernel_span, place_on, resize_lanczos3,
     resize_lanczos3_cropped, resize_lanczos3_cropped_owned, resize_lanczos3_cut,
-    resize_lanczos3_lent, resize_lanczos3_owned, view_holds_no_more,
+    resize_lanczos3_lent, resize_lanczos3_owned, resize_lanczos3_unturned, unturned_holds_less,
+    upright, view_holds_no_more,
 };
 pub(in crate::engine) use resize::{SizeCap, resize_target, scale_px};
 pub(crate) use resize::{cap_dimensions, has_zero_side};
@@ -270,18 +271,21 @@ enum Decoded {
     /// animated source's first frame when the output is a
     /// still format), with the source metadata (boxed, so
     /// the variant stays small). The third field is set for a
-    /// JPEG decoded at reduced scale
-    /// (issue #653): the image the frame is a reduction of,
-    /// whose size is the source's wherever one is reported
-    /// or resolved against. The last is set for a frame left
-    /// in its profile's space for the chain to convert after
-    /// its first resample (issue #813): the index of the
-    /// operation the conversion follows (see
+    /// JPEG decoded at reduced scale (issue #653): the image
+    /// the frame is a reduction of, whose size is the source's
+    /// wherever one is reported or resolved against. The
+    /// fourth is the EXIF orientation that turns a frame
+    /// decoded at full size upright, still to apply (issue
+    /// #805; see [`Engine::still_chain`]). The last is set for
+    /// a frame left in its profile's space for the chain to
+    /// convert after its first resample (issue #813): the
+    /// index of the operation the conversion follows (see
     /// [`chain::convert_after`]).
     Still(
         DynamicImage,
         Box<crate::color::SourceMeta>,
         Option<jpeg_scaled::Reduced>,
+        Option<u32>,
         Option<usize>,
     ),
     /// An animated source the animated or video path
@@ -480,10 +484,10 @@ impl Engine {
         let keep_profile = directives.keep_profile
             && matches!(resolved_output, ImageFormat::Jpeg | ImageFormat::Png);
         Self::preflight(directives, &ctx, detected)?;
-        let (img, source_meta, reduced, convert_after) =
+        let (img, source_meta, reduced, orientation, convert_after) =
             match Self::decode_source(&source, ops, &ctx, directives, keep_profile)? {
-                Decoded::Still(img, source_meta, reduced, convert_after) => {
-                    (img, *source_meta, reduced, convert_after)
+                Decoded::Still(img, source_meta, reduced, orientation, convert_after) => {
+                    (img, *source_meta, reduced, orientation, convert_after)
                 }
                 Decoded::Rendered(processed) => return Ok(*processed),
             };
@@ -500,7 +504,7 @@ impl Engine {
         ctx.check_deadline()?;
         let srgb_after = convert_after.zip(source_meta.icc.as_deref());
         let (outcome, (source_width, source_height)) =
-            Self::still_chain(img, reduced, srgb_after, ops, &ctx, directives)?;
+            Self::still_chain(img, reduced, orientation, srgb_after, ops, &ctx, directives)?;
         let ApplyOutcome {
             img,
             encode_opts,
@@ -586,17 +590,39 @@ impl Engine {
     /// image's part of the frame to that target. Every
     /// operation after it starts from an image of the size it
     /// always started from.
+    ///
+    /// A frame decoded at full size comes with the EXIF
+    /// `orientation` that turns it upright still to apply
+    /// (issue #805). When the chain's first operation resamples
+    /// the frame (see [`chain::takes_unturned`]), that operation
+    /// reads the frame as it is stored and makes the bytes the
+    /// upright frame would have made; every other chain starts
+    /// from the frame turned upright here, as the decode stage
+    /// turned it before. Either way the source size, the
+    /// `no_upscale` cap and every size the chain works out are
+    /// the upright image's, and the first operation hands on
+    /// the upright image, which is the image `srgb_after`
+    /// converts when it follows that operation.
     fn still_chain(
         img: DynamicImage,
         reduced: Option<jpeg_scaled::Reduced>,
+        orientation: Option<u32>,
         srgb_after: Option<(usize, &[u8])>,
         ops: &[Operation],
         ctx: &ProcessContext<'_>,
         directives: &crate::url::RequestDirectives,
     ) -> Result<(ApplyOutcome, (u32, u32)), EngineError> {
-        let source_size = match reduced {
-            Some(reduced) => reduced.full,
-            None => (img.width(), img.height()),
+        let (img, unturned) = match orientation {
+            Some(orientation @ 2..=8) if !turns_first() && chain::takes_unturned(ops, &img) => {
+                (img, Some(orientation))
+            }
+            Some(orientation) => (apply_orientation(img, orientation), None),
+            None => (img, None),
+        };
+        let source_size = match (reduced, unturned) {
+            (Some(reduced), _) => reduced.full,
+            (None, Some(orientation)) => resize::upright((img.width(), img.height()), orientation),
+            (None, None) => (img.width(), img.height()),
         };
         // `no_upscale` is a request-wide directive, like the encoding
         // directives: wherever it appears, it caps every resize in
@@ -610,6 +636,7 @@ impl Engine {
         let dpr = dpr_factor(directives.dpr, ctx);
         let mut chain = ChainState::new(ops, cap, dpr, ctx, directives, None);
         chain.reduced = reduced;
+        chain.unturned = unturned;
         chain.srgb_after = srgb_after;
         Ok((chain.run(img, ops)?, source_size))
     }
@@ -932,10 +959,12 @@ impl Engine {
                 source_meta,
             );
         }
-        // Set when the decode hands on a reduced frame, and
-        // when it leaves the conversion to sRGB to the chain
-        // (see [`Decoded::Still`]).
+        // Set when the decode hands on a reduced frame, when it
+        // hands on a frame with its EXIF orientation still to
+        // apply, and when it leaves the conversion to sRGB to
+        // the chain (see [`Decoded::Still`]).
         let mut reduced = None;
+        let mut unturned = None;
         let mut convert_after = None;
         let img = if let Some(screened) = &source.svg {
             // Rasterize at the size the request is heading for
@@ -997,8 +1026,19 @@ impl Engine {
             // tag instead of the pixels. Honor it before any
             // operation, so sizes and crops see the image as the
             // viewer would. (GIFs carry no EXIF, hence the split.)
-            if let Some(orientation) = orientation {
-                img = apply_orientation(img, orientation);
+            // A reduced frame is turned here. A frame at full size
+            // is handed on as it is stored, with its orientation,
+            // and the chain's first operation turns it or reads it
+            // as it is (issue #805; see [`Engine::still_chain`]):
+            // the color conversion below works pixel by pixel, so
+            // it makes the same pixels either way, and one left
+            // to the chain runs on the upright image its first
+            // resample hands on.
+            match orientation {
+                Some(orientation) if reduced.is_some() => {
+                    img = apply_orientation(img, orientation);
+                }
+                orientation => unturned = orientation,
             }
             // Color management: pixels arrive in the source
             // profile's space; convert to sRGB so every later
@@ -1027,6 +1067,7 @@ impl Engine {
                     convert_after = chain::convert_after(
                         ops,
                         (img.width(), img.height()),
+                        unturned,
                         reduced,
                         dpr,
                         directives.no_upscale,
@@ -1043,6 +1084,7 @@ impl Engine {
             img,
             Box::new(source_meta),
             reduced,
+            unturned,
             convert_after,
         ))
     }
@@ -1088,7 +1130,13 @@ impl Engine {
             }
         }
         let first = DynamicImage::ImageRgba8(frames.first.into_buffer());
-        Ok(Decoded::Still(first, Box::new(source_meta), None, None))
+        Ok(Decoded::Still(
+            first,
+            Box::new(source_meta),
+            None,
+            None,
+            None,
+        ))
     }
 
     /// Resolve the quality directive against the final image
@@ -1502,6 +1550,25 @@ fn output_is_eight_bit(output: ImageFormat) -> bool {
 /// A rectangle of an image as (left, top, width, height).
 type Window = (u32, u32, u32, u32);
 
+#[cfg(test)]
+thread_local! {
+    /// Makes [`Engine::still_chain`] turn every frame upright
+    /// before the chain runs, as the decode stage did before
+    /// issue #805, so a test can hold a render against that
+    /// order.
+    pub(in crate::engine) static TURN_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the test-only `TURN_FIRST` switch is set on this
+/// thread; never in a build that is not a test.
+fn turns_first() -> bool {
+    #[cfg(test)]
+    if TURN_FIRST.get() {
+        return true;
+    }
+    false
+}
+
 mod encode;
 mod jpeg_scaled;
 mod overlay_scale;
@@ -1526,6 +1593,11 @@ mod identity_proofs;
 // Small frames with an alpha channel through every encoder.
 #[cfg(test)]
 mod small_frame_tests;
+
+// A frame resampled in its stored orientation, against the
+// frame turned upright first (issue #805).
+#[cfg(test)]
+mod unturned_tests;
 
 // Animated GIF frames prepared on several threads.
 #[cfg(test)]

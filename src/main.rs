@@ -1149,7 +1149,9 @@ fn shutdown_signal() -> impl std::future::Future<Output = ()> {
 /// measures filter primitive subregions in
 /// `objectBoundingBox` units against the element, and draws
 /// a `textPath` whose `path` attribute holds its path, so
-/// renders of an SVG that uses any of these change, #852).
+/// renders of an SVG that uses any of these change, #852;
+/// and a JPEG whose only EXIF segment comes after its first
+/// scan, which now renders as stored, #788).
 const RENDERING_VERSION: u32 = 10;
 
 /// Fingerprint the configuration that shapes rendered

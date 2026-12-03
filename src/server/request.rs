@@ -6,11 +6,11 @@
 //!
 //! server.rs re-exports what the router and the tests use.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use axum::extract::State;
-use axum::http::{HeaderMap, header};
+use axum::http::{HeaderMap, HeaderName, header};
 use axum::response::Response;
 
 use super::admission::{
@@ -29,10 +29,12 @@ use super::flight::finish_started_miss;
 
 /// The DPR hint headers [`dpr_hint`] reads, the
 /// structured one first.
+#[cfg(any(test, doc))]
 pub(in crate::server) const DPR_HINT_HEADERS: [&str; 2] = ["Sec-CH-DPR", "DPR"];
 
 /// The width hint headers [`width_hint`] reads, in the
 /// order it prefers them.
+#[cfg(any(test, doc))]
 pub(in crate::server) const WIDTH_HINT_HEADERS: [&str; 4] = [
     "Sec-CH-Width",
     "Width",
@@ -41,7 +43,30 @@ pub(in crate::server) const WIDTH_HINT_HEADERS: [&str; 4] = [
 ];
 
 /// The header [`save_data_hint`] reads.
+#[cfg(any(test, doc))]
 pub(in crate::server) const SAVE_DATA_HEADER: &str = "Save-Data";
+
+/// [`DPR_HINT_HEADERS`], [`WIDTH_HINT_HEADERS`] and
+/// [`SAVE_DATA_HEADER`] as the header names the readers look up,
+/// in the same order, built once (issue #800): a lookup by
+/// `&str` parses and lowercases the name every time. The
+/// readers use only these; the spellings above stay for the
+/// tests, which hold them to `Vary` and to these names.
+pub(in crate::server) static DPR_HINT_NAMES: [HeaderName; 2] = [
+    HeaderName::from_static("sec-ch-dpr"),
+    HeaderName::from_static("dpr"),
+];
+pub(in crate::server) static WIDTH_HINT_NAMES: [HeaderName; 4] = [
+    HeaderName::from_static("sec-ch-width"),
+    HeaderName::from_static("width"),
+    HeaderName::from_static("sec-ch-viewport-width"),
+    HeaderName::from_static("viewport-width"),
+];
+pub(in crate::server) static SAVE_DATA_NAME: HeaderName = HeaderName::from_static("save-data");
+
+/// The request ID's header, read on the request and set on the
+/// answer.
+static X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 
 /// The `Vary` of every image-route answer while the server
 /// reads client hints: `Accept` and every header the hint
@@ -73,7 +98,7 @@ pub(in crate::server) fn image_vary(client_hints: bool) -> axum::http::HeaderVal
 /// in the engine rather than failing the request (issue
 /// #529).
 pub(in crate::server) fn dpr_hint(headers: &HeaderMap) -> Option<f32> {
-    let [first, legacy] = DPR_HINT_HEADERS;
+    let [first, legacy] = &DPR_HINT_NAMES;
     let raw = headers
         .get(first)
         .or_else(|| headers.get(legacy))
@@ -91,7 +116,7 @@ pub(in crate::server) fn dpr_hint(headers: &HeaderMap) -> Option<f32> {
 /// unparsable, or out-of-range value is no hint, never an
 /// error.
 pub(in crate::server) fn width_hint(headers: &HeaderMap) -> Option<u32> {
-    for name in WIDTH_HINT_HEADERS {
+    for name in &WIDTH_HINT_NAMES {
         let Some(raw) = headers.get(name).and_then(|v| v.to_str().ok()) else {
             continue;
         };
@@ -133,22 +158,38 @@ pub(in crate::server) fn quantize_width(width: u32, step: u32) -> u32 {
 /// Whether the client sent `Save-Data: on`.
 pub(in crate::server) fn save_data_hint(headers: &HeaderMap) -> bool {
     headers
-        .get(SAVE_DATA_HEADER)
+        .get(&SAVE_DATA_NAME)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("on"))
 }
 
-fn generate_request_id() -> String {
-    use sha2::Digest as _;
+/// A request ID the server makes: 16 lowercase hex digits,
+/// SipHash-1-3 of a per-process counter under a key drawn once
+/// per process (issue #800). The counter keeps a process's IDs
+/// apart, and the key keeps them unpredictable, as the SHA-256
+/// of the time and the counter they replace did, with no clock
+/// read and no string formatted to be hashed.
+pub(in crate::server) fn generate_request_id() -> String {
+    use std::hash::Hasher as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    static KEY: LazyLock<(u64, u64)> = LazyLock::new(|| {
+        // The standard library seeds every `RandomState` from
+        // the operating system's random source and steps the
+        // seed for each new one, so a constant hashed under two
+        // fresh ones gives two 64-bit halves nobody outside
+        // this process can predict (as src/ai/memo.rs draws its
+        // key).
+        let half = || {
+            use std::hash::BuildHasher as _;
+            std::collections::hash_map::RandomState::new().hash_one("request id")
+        };
+        (half(), half())
+    });
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let digest = sha2::Sha256::digest(format!("{nanos}-{n}").as_bytes());
-    hex::encode(&digest[..8])
+    let mut hasher = siphasher::sip::SipHasher13::new_with_keys(KEY.0, KEY.1);
+    hasher.write_u64(n);
+    format!("{:016x}", hasher.finish())
 }
 
 /// The request ID a client chose with `X-Request-Id`, when
@@ -290,7 +331,7 @@ pub(in crate::server) async fn handle(
     // parser rejects, instead of silently serving the same
     // content under a second spelling.
     let path = uri.path().strip_prefix('/').unwrap_or(uri.path());
-    let chosen_id = client_request_id(headers.get("x-request-id").and_then(|v| v.to_str().ok()));
+    let chosen_id = client_request_id(headers.get(&X_REQUEST_ID).and_then(|v| v.to_str().ok()));
     let chose_id = chosen_id.is_some();
     // From here the request owes its line and its metrics
     // update (issue #707): its record files them when it is
@@ -329,10 +370,9 @@ pub(in crate::server) async fn handle(
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| has_directive(v, "public"));
     if !shared {
-        response.headers_mut().insert(
-            axum::http::HeaderName::from_static("x-request-id"),
-            record.request_id.parse().unwrap(),
-        );
+        response
+            .headers_mut()
+            .insert(X_REQUEST_ID.clone(), record.request_id.parse().unwrap());
     }
     // The line goes to the request log (issue #642), which
     // by default queues it for its writer thread: the

@@ -21,16 +21,16 @@ use super::limits::{
 };
 use super::overlay::{blend_overlay_keeping, overlay_watermark};
 use super::resize::{
-    SizeCap, SourceWindow, apply_fit_in, apply_fit_in_lent, apply_pad, apply_size,
-    apply_size_cropped, apply_size_lent, apply_size_windowed, cap_dimensions, fit_in_target,
-    resize_lanczos3, resize_target, scale_px,
+    SizeCap, SourceWindow, apply_fit_in, apply_fit_in_lent, apply_fit_in_unturned, apply_pad,
+    apply_pad_unturned, apply_size, apply_size_cropped, apply_size_lent, apply_size_windowed,
+    cap_dimensions, fit_in_target, resize_lanczos3, resize_target, scale_px, upright,
 };
 use super::{
     EngineError, InpaintRecord, ObjectsCropRecord, ProcessContext, SegmentObject, SegmentRecord,
-    jpeg_scaled,
+    apply_orientation, jpeg_scaled,
 };
 use crate::filters::EncodeOptions;
-use crate::url::{Align, Dimension, Filter, ImageSize, Operation, PlainFilter};
+use crate::url::{Align, Dimension, Filter, ImageSize, Operation, PadFill, PlainFilter};
 
 #[cfg(doc)]
 use super::Engine;
@@ -184,6 +184,41 @@ pub(in crate::engine) struct FusionPlan {
     pub(in crate::engine) window: (u32, u32, u32, u32),
 }
 
+/// Whether a still's chain starts from `img` as it is stored
+/// when the decode stage hands it on with an EXIF orientation
+/// still to apply (issue #805): an 8-bit frame, and a first
+/// operation that [`reads_unturned`]. The resample of such an
+/// operation reads the stored frame and makes the upright
+/// frame's bytes without turning it; any other chain turns the
+/// frame upright first.
+pub(in crate::engine) fn takes_unturned(ops: &[Operation], img: &DynamicImage) -> bool {
+    let eight_bit = matches!(
+        img,
+        DynamicImage::ImageLuma8(_)
+            | DynamicImage::ImageLumaA8(_)
+            | DynamicImage::ImageRgb8(_)
+            | DynamicImage::ImageRgba8(_)
+    );
+    eight_bit && ops.first().is_some_and(reads_unturned)
+}
+
+/// Whether `op`, as a chain's first operation, reads a frame in
+/// its stored orientation (issue #805): an operation whose first
+/// step resamples the whole image or a window of it decided from
+/// its dimensions alone. That is a resize, a fit-in, a pad with a
+/// solid fill (a blurred one scales the frame itself for its
+/// bars), and a crop to a fixed alignment (a smart, face or
+/// object crop reads the pixels to place its window). Each works
+/// out its sizes from the upright dimensions.
+pub(in crate::engine) fn reads_unturned(op: &Operation) -> bool {
+    match op {
+        Operation::Size(_) | Operation::FitIn { .. } => true,
+        Operation::Pad { fill, .. } => *fill != PadFill::Blur,
+        Operation::Crop { align, .. } => jpeg_scaled::is_fixed_fill_align(align),
+        _ => false,
+    }
+}
+
 /// Decide whether the chain's crop and resize fuse (issue
 /// #287). The gates, one per condition:
 ///
@@ -312,13 +347,34 @@ pub(in crate::engine) fn fusion_plan(ops: &[Operation]) -> Option<FusionPlan> {
 /// `no_upscale`. The decode stage asks this only of an 8-bit
 /// RGB frame and a request that does not keep the profile (see
 /// `Engine::decode_source`).
+///
+/// Every size here is the upright image's, because every size
+/// the chain works out is. `stored` is the frame as the decode
+/// stage hands it on, and `unturned` the EXIF orientation it
+/// still has to apply: a frame decoded at full size reaches the
+/// chain as it is stored (issue #805), and the chain either
+/// turns it upright before its first operation or has that
+/// operation read it as stored, resolving the target against
+/// the upright dimensions, swapped from the stored ones for
+/// orientations 5 to 8, with the upright source size as the
+/// `no_upscale` cap. So `frame` below is the stored size turned
+/// upright: on the stored axes a `35x0` of a frame stored 40x30
+/// at orientation 6 would resolve to 35x26, a shrink, where the
+/// chain resolves 35x46 on the upright 30x40, an enlargement
+/// that converts first. The count the target is held to is the
+/// frame's, which a turn does not change. A reduced frame comes
+/// turned already (`unturned` is `None`), with `reduced` upright.
+/// Either way the chain's first resample hands on the upright
+/// image at the target, and the conversion runs on that.
 pub(in crate::engine) fn convert_after(
     ops: &[Operation],
-    frame: (u32, u32),
+    stored: (u32, u32),
+    unturned: Option<u32>,
     reduced: Option<jpeg_scaled::Reduced>,
     dpr: f32,
     no_upscale: bool,
 ) -> Option<usize> {
+    let frame = upright(stored, unturned.unwrap_or(1));
     let source = reduced.map_or(frame, |reduced| reduced.full);
     let cap = no_upscale.then_some(source);
     let axes = cap.map(|(cw, ch)| SizeCap::Axes(cw, ch));
@@ -434,6 +490,12 @@ pub(in crate::engine) struct ChainState<'r, 'a> {
     /// resampled the frame to its target (see
     /// [`Engine::still_chain`]).
     pub(in crate::engine) reduced: Option<jpeg_scaled::Reduced>,
+    /// The EXIF orientation that turns the frame in hand
+    /// upright, when the chain starts from the frame as it is
+    /// stored (issue #805), until the chain's first operation,
+    /// one [`takes_unturned`] names, has read it (see
+    /// [`Engine::still_chain`]).
+    pub(in crate::engine) unturned: Option<u32>,
     /// The conversion to sRGB the chain runs after one of its
     /// operations (issue #813): that operation's index, and
     /// the source's profile. Set by [`Engine::still_chain`]
@@ -486,6 +548,7 @@ impl<'r, 'a> ChainState<'r, 'a> {
             fusion: fusion_plan(ops),
             fused_window: None,
             reduced: None,
+            unturned: None,
             srgb_after: None,
         }
     }
@@ -612,6 +675,11 @@ impl<'r, 'a> ChainState<'r, 'a> {
         op: &Operation,
     ) -> Result<Option<DynamicImage>, EngineError> {
         self.ctx.check_deadline()?;
+        // A frame still in its stored orientation (issue #805)
+        // runs on a copy, which the chain turns upright first.
+        if self.unturned.is_some() {
+            return Ok(None);
+        }
         let img = match op {
             Operation::Size(size) if self.fused_window.is_none() && self.reduced.is_none() => {
                 let cap = self.cap.map(|(cw, ch)| SizeCap::Axes(cw, ch));
@@ -648,6 +716,15 @@ impl<'r, 'a> ChainState<'r, 'a> {
         op_index: usize,
         op: &Operation,
     ) -> Result<DynamicImage, EngineError> {
+        // A frame still in its stored orientation reaches only
+        // an operation that reads it so (issue #805); any other
+        // gets it turned upright first.
+        if let Some(orientation) = self.unturned
+            && !reads_unturned(op)
+        {
+            self.unturned = None;
+            img = apply_orientation(img, orientation);
+        }
         match op {
             Operation::DebugFocal => self.debug_armed = true,
             // Frame selection already happened at decode
@@ -682,6 +759,17 @@ impl<'r, 'a> ChainState<'r, 'a> {
                         self.dpr,
                         SourceWindow::Reduced(reduced),
                     )?
+                } else if let Some(orientation) = self.unturned.take() {
+                    // The frame as it is stored (issue #805):
+                    // the size resolves against the upright
+                    // image, and the resample reads the frame.
+                    apply_size_windowed(
+                        img,
+                        size,
+                        self.cap.map(|(cw, ch)| SizeCap::Axes(cw, ch)),
+                        self.dpr,
+                        SourceWindow::Unturned(orientation),
+                    )?
                 } else {
                     apply_size(
                         img,
@@ -693,7 +781,17 @@ impl<'r, 'a> ChainState<'r, 'a> {
                 self.focal_resized(&img, size.flip_horizontal, size.flip_vertical);
             }
             Operation::FitIn { size, adaptive } => {
-                img = apply_fit_in(img, size, *adaptive, self.cap, self.dpr)?;
+                img = match self.unturned.take() {
+                    Some(orientation) => apply_fit_in_unturned(
+                        img,
+                        orientation,
+                        size,
+                        *adaptive,
+                        self.cap,
+                        self.dpr,
+                    )?,
+                    None => apply_fit_in(img, size, *adaptive, self.cap, self.dpr)?,
+                };
                 self.focal_resized(&img, false, false);
             }
             Operation::Pad { size, fill } => {
@@ -707,15 +805,26 @@ impl<'r, 'a> ChainState<'r, 'a> {
                         ));
                     }
                 };
-                let (padded, placed) = apply_pad(
-                    img,
-                    tw,
-                    th,
-                    *fill,
-                    self.directives.fill,
-                    self.cap,
-                    self.ctx.deadline,
-                )?;
+                let (padded, placed) = match self.unturned.take() {
+                    Some(orientation) => apply_pad_unturned(
+                        img,
+                        orientation,
+                        (tw, th),
+                        *fill,
+                        self.directives.fill,
+                        self.cap,
+                        self.ctx.deadline,
+                    )?,
+                    None => apply_pad(
+                        img,
+                        tw,
+                        th,
+                        *fill,
+                        self.directives.fill,
+                        self.cap,
+                        self.ctx.deadline,
+                    )?,
+                };
                 img = padded;
                 let dims = (img.width(), img.height());
                 self.focal = self.focal.map(|f| f.placed(placed, dims));
@@ -904,7 +1013,8 @@ impl<'r, 'a> ChainState<'r, 'a> {
             Some(cap) => cap_dimensions(tw, th, cap),
             None => (tw, th),
         };
-        check_output_size(target.0, target.1, (img.width(), img.height()))?;
+        let dims = upright((img.width(), img.height()), self.unturned.unwrap_or(1));
+        check_output_size(target.0, target.1, dims)?;
         // The resize lands in the frame's layout (issue #784).
         check_output_bytes(target.0, target.1, img.color())?;
         // A reduced JPEG decode whose first operation is this
@@ -929,6 +1039,35 @@ impl<'r, 'a> ChainState<'r, 'a> {
                 self.cap.map(|(cw, ch)| SizeCap::Fit(cw, ch)),
                 1.0,
                 SourceWindow::ReducedCrop { reduced, window },
+            );
+        }
+        // The frame as it is stored, ahead of a crop to a fixed
+        // alignment (issue #805; [`reads_unturned`] lets no other
+        // crop see it): the window is the one the crop decides on
+        // the upright image, from its dimensions alone, as below,
+        // and the resize reads it from the stored frame.
+        if let Some(orientation) = self.unturned.take() {
+            let (w, h) = dims;
+            let matches =
+                tw == 0 || th == 0 || u64::from(w) * u64::from(th) == u64::from(tw) * u64::from(h);
+            return apply_size_windowed(
+                img,
+                &ImageSize {
+                    width: Dimension::Pixels(tw),
+                    height: Dimension::Pixels(th),
+                    flip_horizontal: false,
+                    flip_vertical: false,
+                },
+                self.cap.map(|(cw, ch)| SizeCap::Fit(cw, ch)),
+                1.0,
+                if matches {
+                    SourceWindow::Unturned(orientation)
+                } else {
+                    SourceWindow::UnturnedCut(
+                        orientation,
+                        crate::crop::fill_window_aligned(w, h, tw, th, align),
+                    )
+                },
             );
         }
         // The crop consumes any pending focal form, mapped

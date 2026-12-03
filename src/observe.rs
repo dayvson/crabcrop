@@ -11,6 +11,7 @@
 //! #707): the server's record of the request files them when it
 //! is dropped unfiled.
 
+use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -138,9 +139,13 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-/// Escape a string for inclusion in a JSON string literal.
-fn escape_json(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+/// Append `s` to `out`, escaped for a JSON string literal.
+/// Most strings need no escape, and are copied whole.
+fn push_escaped(out: &mut String, s: &str) {
+    if !s.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20) {
+        out.push_str(s);
+        return;
+    }
     for c in s.chars() {
         match c {
             '"' => out.push_str("\\\""),
@@ -148,11 +153,35 @@ fn escape_json(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
-    out
+}
+
+/// Append [`ms`]`(d)` to `out` as `{:.1}` writes it, in
+/// integers where that gives the same digits (issue #800).
+/// Ten times the value is within 2^-23 of exact below 9e8,
+/// far less than a millionth, so outside a millionth of a tie
+/// its rounding to an integer is the formatter's rounding of
+/// the value to one decimal. Within one, and above 9e8, the
+/// formatter decides.
+fn push_ms(out: &mut String, d: Duration) {
+    let x = ms(d);
+    let tenths = x * 10.0;
+    if tenths < 9.0e8 {
+        let floor = tenths.floor();
+        let fraction = tenths - floor;
+        if (fraction - 0.5).abs() > 1e-6 {
+            // An integer below 9e8: the cast is exact.
+            let n = floor as u64 + u64::from(fraction > 0.5);
+            let _ = write!(out, "{}.{}", n / 10, n % 10);
+            return;
+        }
+    }
+    let _ = write!(out, "{x:.1}");
 }
 
 impl RequestRecord {
@@ -162,24 +191,41 @@ impl RequestRecord {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        format!(
-            "{{\"ts\":{ts},\"method\":\"{}\",\"ops\":\"{}\",\"status\":{},\
-             \"verify_ms\":{:.1},\"load_ms\":{:.1},\"process_ms\":{:.1},\"total_ms\":{:.1},\
-             \"cache\":\"{}\",\"fallback\":{},\"bytes_in\":{},\"bytes_out\":{},\
-             \"request_id\":\"{}\"}}",
-            escape_json(self.method),
-            escape_json(&self.ops),
-            self.status,
-            ms(self.verify),
-            ms(self.load),
-            ms(self.process),
-            ms(self.total),
-            if self.cache_hit { "hit" } else { "miss" },
-            self.fallback,
-            self.bytes_in,
-            self.bytes_out,
-            escape_json(&self.request_id),
-        )
+        self.to_json_at(ts)
+    }
+
+    /// [`RequestRecord::to_json`] at `ts`, in milliseconds since
+    /// the epoch: written into one buffer, the strings escaped
+    /// into it and the durations by [`push_ms`] (issue #800).
+    /// The text is what one `format!` with `{:.1}` durations
+    /// wrote before, character for character.
+    fn to_json_at(&self, ts: u128) -> String {
+        let mut out = String::with_capacity(256 + self.ops.len() + self.request_id.len());
+        let _ = write!(out, "{{\"ts\":{ts},\"method\":\"");
+        push_escaped(&mut out, self.method);
+        out.push_str("\",\"ops\":\"");
+        push_escaped(&mut out, &self.ops);
+        let _ = write!(out, "\",\"status\":{},\"verify_ms\":", self.status);
+        push_ms(&mut out, self.verify);
+        out.push_str(",\"load_ms\":");
+        push_ms(&mut out, self.load);
+        out.push_str(",\"process_ms\":");
+        push_ms(&mut out, self.process);
+        out.push_str(",\"total_ms\":");
+        push_ms(&mut out, self.total);
+        out.push_str(if self.cache_hit {
+            ",\"cache\":\"hit\",\"fallback\":"
+        } else {
+            ",\"cache\":\"miss\",\"fallback\":"
+        });
+        let _ = write!(
+            out,
+            "{},\"bytes_in\":{},\"bytes_out\":{},\"request_id\":\"",
+            self.fallback, self.bytes_in, self.bytes_out
+        );
+        push_escaped(&mut out, &self.request_id);
+        out.push_str("\"}");
+        out
     }
 }
 
@@ -427,6 +473,117 @@ pub(crate) fn undescribed_series(exposition: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The line as `to_json` wrote it before issue #800, with
+    /// one `format!`, `{:.1}` durations and escaped copies.
+    fn line_before_800(record: &RequestRecord, ts: u128) -> String {
+        fn escape_json(s: &str) -> String {
+            let mut out = String::with_capacity(s.len());
+            for c in s.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => out.push(c),
+                }
+            }
+            out
+        }
+        format!(
+            "{{\"ts\":{ts},\"method\":\"{}\",\"ops\":\"{}\",\"status\":{},\
+             \"verify_ms\":{:.1},\"load_ms\":{:.1},\"process_ms\":{:.1},\"total_ms\":{:.1},\
+             \"cache\":\"{}\",\"fallback\":{},\"bytes_in\":{},\"bytes_out\":{},\
+             \"request_id\":\"{}\"}}",
+            escape_json(record.method),
+            escape_json(&record.ops),
+            record.status,
+            ms(record.verify),
+            ms(record.load),
+            ms(record.process),
+            ms(record.total),
+            if record.cache_hit { "hit" } else { "miss" },
+            record.fallback,
+            record.bytes_in,
+            record.bytes_out,
+            escape_json(&record.request_id),
+        )
+    }
+
+    #[test]
+    fn the_log_line_is_the_text_one_format_wrote_over_two_million_records() {
+        // Issue #800: the line is written into one buffer and
+        // its durations rounded in integers, and must still be
+        // the same text. The durations cover every range the
+        // rounding takes (exact .x5 ties, a nanosecond either
+        // side of one, sub-microsecond values, hours, and values
+        // past the integer range), and the strings the escapes.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut durations = vec![
+            Duration::ZERO,
+            Duration::from_nanos(1),
+            Duration::from_nanos(49_999),
+            Duration::from_nanos(50_000),
+            Duration::from_nanos(50_001),
+            Duration::from_nanos(150_000),
+            Duration::from_nanos(250_000),
+            Duration::from_nanos(349_999),
+            Duration::from_nanos(350_000),
+            Duration::from_nanos(750_000),
+            Duration::from_micros(999_950),
+            Duration::from_secs(3600),
+            Duration::from_secs(90_000),
+            Duration::from_secs(89_999) + Duration::from_nanos(950_000_000),
+            Duration::from_secs(1 << 40),
+            Duration::MAX,
+        ];
+        while durations.len() < 2_000_000 {
+            let r = next();
+            durations.push(match r % 5 {
+                0 => Duration::from_nanos(r % 10_000_000),
+                // An exact tie, or a nanosecond or two off one.
+                1 => Duration::from_nanos((r % 100_000) * 50_000 + (r >> 40) % 3),
+                2 => Duration::from_nanos((r % 2_000_000) * 50_000),
+                3 => Duration::from_nanos(r % 100_000_000_000),
+                _ => Duration::from_nanos(r % 200_000_000_000_000),
+            });
+        }
+        let strings = [
+            "800x0/filters:format(webp)",
+            "",
+            "a\"b\\c\n\r\t\u{1}\u{1f}é😀",
+        ];
+        for (i, d) in durations.iter().enumerate() {
+            let record = RequestRecord {
+                method: if i % 2 == 0 { "GET" } else { "HEAD" },
+                ops: strings[i % 3].to_string(),
+                status: 200 + (i % 300) as u16,
+                verify: *d,
+                load: *d / 3,
+                process: d.saturating_mul(7) / 5,
+                total: d.saturating_add(Duration::from_nanos(i as u64)),
+                cache_hit: i % 2 == 1,
+                fallback: i % 5 == 0,
+                bytes_in: i * 31,
+                bytes_out: i * 17,
+                request_id: match i % 7 {
+                    0 => "x\"y".to_string(),
+                    _ => format!("{i:016x}"),
+                },
+                ..RequestRecord::default()
+            };
+            let ts = 1_700_000_000_123 + i as u128;
+            assert_eq!(record.to_json_at(ts), line_before_800(&record, ts), "{d:?}");
+        }
+    }
 
     fn record(status: u16) -> RequestRecord {
         RequestRecord {
