@@ -2089,6 +2089,139 @@ fn orientations_match_the_image_crate() {
     assert_eq!(checked, (ORIENTATION_LAYOUTS * 7 + 1) * 10);
 }
 
+/// Every EXIF orientation value turns a frame as the EXIF
+/// standard defines it, checked pixel by pixel against that
+/// definition rather than the image crate (issue #809): output
+/// pixel (x, y) is the stored pixel the value names, for every
+/// one of the ten layouts a decode can hand on. The sizes run
+/// from one pixel through one-pixel lines and odd sides to
+/// either side of the quarter turns' block of rows and of the
+/// 64-pixel tiles of the banded turns, and the 8-bit layouts
+/// are also checked at odd sizes past three million bytes,
+/// where the in-place mirror runs in bands, and past four
+/// million, where the half turn, the mirror and the
+/// three-quarter turns copy in bands over threads.
+#[test]
+fn orientations_match_their_definition_pixel_by_pixel() {
+    /// A frame of noise in layout `layout` of the ten.
+    fn frame(layout: usize, w: u32, h: u32) -> DynamicImage {
+        let mut state = 0x2545_f491_4f6c_dd1d ^ (u64::from(w) << 32 | u64::from(h));
+        let mut words = |channels: u32| -> Vec<u16> {
+            (0..w * h * channels)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state as u16
+                })
+                .collect()
+        };
+        let narrow = |words: Vec<u16>| -> Vec<u8> { words.into_iter().map(|v| v as u8).collect() };
+        match layout {
+            0 => DynamicImage::ImageLuma8(
+                image::ImageBuffer::from_raw(w, h, narrow(words(1))).unwrap(),
+            ),
+            1 => DynamicImage::ImageLumaA8(
+                image::ImageBuffer::from_raw(w, h, narrow(words(2))).unwrap(),
+            ),
+            2 => DynamicImage::ImageRgb8(
+                image::ImageBuffer::from_raw(w, h, narrow(words(3))).unwrap(),
+            ),
+            3 => DynamicImage::ImageRgba8(
+                image::ImageBuffer::from_raw(w, h, narrow(words(4))).unwrap(),
+            ),
+            4 => DynamicImage::ImageLuma16(image::ImageBuffer::from_raw(w, h, words(1)).unwrap()),
+            5 => DynamicImage::ImageLumaA16(image::ImageBuffer::from_raw(w, h, words(2)).unwrap()),
+            6 => DynamicImage::ImageRgb16(image::ImageBuffer::from_raw(w, h, words(3)).unwrap()),
+            7 => DynamicImage::ImageRgba16(image::ImageBuffer::from_raw(w, h, words(4)).unwrap()),
+            8 => {
+                let samples = words(3).into_iter().map(|v| f32::from(v) / 4096.0 - 2.0);
+                DynamicImage::ImageRgb32F(
+                    image::ImageBuffer::from_raw(w, h, samples.collect()).unwrap(),
+                )
+            }
+            _ => {
+                let samples = words(4).into_iter().map(|v| f32::from(v) / 4096.0 - 2.0);
+                DynamicImage::ImageRgba32F(
+                    image::ImageBuffer::from_raw(w, h, samples.collect()).unwrap(),
+                )
+            }
+        }
+    }
+    /// The stored pixel that output pixel (x, y) shows when
+    /// `orientation` turns a `w` x `h` frame upright.
+    fn source(orientation: u32, (w, h): (usize, usize), (x, y): (usize, usize)) -> (usize, usize) {
+        match orientation {
+            2 => (w - 1 - x, y),
+            3 => (w - 1 - x, h - 1 - y),
+            4 => (x, h - 1 - y),
+            5 => (y, x),
+            6 => (y, h - 1 - x),
+            7 => (w - 1 - y, h - 1 - x),
+            8 => (w - 1 - y, x),
+            _ => (x, y),
+        }
+    }
+    let mut checked = 0;
+    let mut check = |img: &DynamicImage| {
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let px = usize::from(img.color().bytes_per_pixel());
+        let stored = img.as_bytes();
+        for orientation in 0..=9 {
+            let (ow, oh) = if (5..=8).contains(&orientation) {
+                (h, w)
+            } else {
+                (w, h)
+            };
+            let mut want = vec![0u8; stored.len()];
+            for (at, out) in want.chunks_exact_mut(px).enumerate() {
+                let (sx, sy) = source(orientation, (w, h), (at % ow, at / ow));
+                out.copy_from_slice(&stored[(sy * w + sx) * px..][..px]);
+            }
+            let got = apply_orientation(img.clone(), orientation);
+            let what = format!("orientation {orientation} of {:?} at {w}x{h}", img.color());
+            assert_eq!(
+                (got.color(), got.width() as usize, got.height() as usize),
+                (img.color(), ow, oh),
+                "{what}"
+            );
+            assert!(got.as_bytes() == want, "{what}");
+            checked += 1;
+        }
+    };
+    let block = 16;
+    let mut small = vec![
+        (1, 1),
+        (1, 2),
+        (2, 1),
+        (1, 37),
+        (37, 1),
+        (2, 3),
+        (3, 2),
+        (7, 5),
+    ];
+    for side in [block - 1, block, block + 1, 2 * block + 1, 63, 64, 65] {
+        small.extend([(side, 7), (7, side), (side, side + 2)]);
+    }
+    for layout in 0..10 {
+        for &(w, h) in &small {
+            check(&frame(layout, w, h));
+        }
+    }
+    // Past three million bytes, under four; past four million,
+    // at odd sides, in each 8-bit layout.
+    for (layout, w, h) in [
+        (2, 1001, 1001),
+        (0, 2003, 1999),
+        (1, 1415, 1415),
+        (2, 1157, 1153),
+        (3, 1003, 999),
+    ] {
+        check(&frame(layout, w, h));
+    }
+    assert_eq!(checked, (10 * small.len() + 5) * 10);
+}
+
 #[test]
 fn avif_format_encodes() {
     let engine = Engine;

@@ -455,3 +455,174 @@ fn the_corpus_jpegs_read_the_orientation_main_read() {
     }
     assert!(read >= 40, "only {read} JPEGs found");
 }
+
+/// The walk finds the orientation in every layout a JPEG's
+/// header can put ahead of the EXIF segment, and stays bounded
+/// on headers that break off (issue #788). Each file is held to
+/// the orientation main's reader read, and to the one named
+/// here: the EXIF segment after a JFIF segment, an XMP packet,
+/// an ICC profile, a quantization table, a Huffman table or the
+/// frame header; after fill bytes, and after restart and TEM
+/// markers, which stand alone; TIFF data in either byte order;
+/// the orientation in the first image's directory, never the
+/// thumbnail's; the first scan of a progressive file, with more
+/// scans after it. A segment with a length of 0 or 1, one that
+/// runs past the end of the file, and an end of image or a
+/// second start of image ahead of the EXIF segment leave no
+/// orientation, on both readers. The one difference is a
+/// segment past the first scan: between two progressive scans
+/// or ahead of the end of the image.
+#[test]
+fn the_exif_walk_finds_the_segment_in_every_layout_ahead_of_the_scan() {
+    let exif = |tiff: Vec<u8>| segment(0xE1, &[&b"Exif\0\0"[..], &tiff[..]].concat());
+    let six = exif(orientation_tiff(true, 6));
+    let six_be = exif(orientation_tiff(false, 6));
+    let jfif = segment(0xE0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0");
+    let xmp = segment(
+        0xE1,
+        b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta><tiff:Orientation>3</tiff:Orientation>",
+    );
+    let icc = segment(
+        0xE2,
+        &[&b"ICC_PROFILE\0\x01\x01"[..], &[0x5A; 40][..]].concat(),
+    );
+    let dqt = segment(0xDB, &[&[0u8][..], &[1u8; 64][..]].concat());
+    let mut table = vec![0x00];
+    table.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    table.push(0);
+    let dht = segment(0xC4, &table);
+    let sof = frame(0xC0, 64, 48, &[0x22, 0x11, 0x11]);
+    let sof2 = frame(0xC2, 64, 48, &[0x22, 0x11, 0x11]);
+    // A first image directory with no orientation and a second,
+    // the thumbnail's, with one; and the two with different ones.
+    let ifds = |little: bool, first: Option<u16>, second: u16| {
+        let short = |v: u16| {
+            let b = if little {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            };
+            [b[0], b[1], 0, 0]
+        };
+        let entry = match first {
+            Some(v) => (0x0112, 3, 1, short(v)),
+            None => (0x0131, 2, 4, *b"Abc\0"),
+        };
+        let mut data = tiff(little, &[entry]);
+        // Point IFD0's next-IFD field at a second directory.
+        let next = data.len() as u32;
+        let at = data.len() - 4;
+        data[at..].copy_from_slice(&if little {
+            next.to_le_bytes()
+        } else {
+            next.to_be_bytes()
+        });
+        let second = tiff(little, &[(0x0112, 3, 1, short(second))]);
+        data.extend_from_slice(&second[8..]);
+        data
+    };
+    let ifd1_only = exif(ifds(false, None, 6));
+    let ifd1_only_le = exif(ifds(true, None, 6));
+    let ifd0_3_ifd1_6 = exif(ifds(true, Some(3), 6));
+    // A scan header, some coded data with stuffed zeros and a
+    // restart marker in it, and nothing after.
+    let scan_data = [
+        &scan(&[1, 2, 3])[..],
+        &[1, 2, 0xFF, 0x00, 3, 0xFF, 0xD3, 4][..],
+    ]
+    .concat();
+    type Case<'a> = (&'a str, Vec<&'a [u8]>, Option<u32>, Option<u32>);
+    let cases: Vec<Case<'_>> = vec![
+        ("after JFIF", vec![&jfif, &six], Some(6), Some(6)),
+        ("after XMP", vec![&jfif, &xmp, &six], Some(6), Some(6)),
+        ("after ICC", vec![&jfif, &icc, &six], Some(6), Some(6)),
+        ("after DQT", vec![&dqt, &six], Some(6), Some(6)),
+        ("after DHT", vec![&dqt, &sof, &dht, &six], Some(6), Some(6)),
+        ("after SOF", vec![&dqt, &sof, &six], Some(6), Some(6)),
+        ("big-endian", vec![&jfif, &six_be], Some(6), Some(6)),
+        (
+            "fill bytes",
+            vec![&jfif, b"\xFF\xFF\xFF", &six],
+            Some(6),
+            Some(6),
+        ),
+        (
+            "stray bytes",
+            vec![&jfif, b"\x00\x12", &six],
+            Some(6),
+            Some(6),
+        ),
+        (
+            "RST and TEM",
+            vec![&jfif, b"\xFF\xD0\xFF\x01\xFF\xD7", &six],
+            Some(6),
+            Some(6),
+        ),
+        ("IFD1 only", vec![&jfif, &ifd1_only], None, None),
+        ("IFD1 only, little-endian", vec![&ifd1_only_le], None, None),
+        ("IFD0 3, IFD1 6", vec![&ifd0_3_ifd1_6], Some(3), Some(3)),
+        (
+            "length 0",
+            vec![&jfif, b"\xFF\xE5\x00\x00", &six],
+            None,
+            None,
+        ),
+        (
+            "length 1",
+            vec![&jfif, b"\xFF\xE5\x00\x01", &six],
+            None,
+            None,
+        ),
+        ("EOI first", vec![&jfif, b"\xFF\xD9", &six], None, None),
+        ("SOI again", vec![&jfif, b"\xFF\xD8", &six], None, None),
+        ("EOI after EXIF", vec![&six, b"\xFF\xD9"], Some(6), Some(6)),
+        (
+            "progressive, more scans after",
+            vec![&six, &dqt, &sof2, &dht, &scan_data, &scan_data],
+            Some(6),
+            Some(6),
+        ),
+        (
+            "between progressive scans",
+            vec![&dqt, &sof2, &dht, &scan_data, &six, &scan_data],
+            Some(6),
+            None,
+        ),
+        (
+            "ahead of EOI",
+            vec![&dqt, &sof, &dht, &scan_data, &six],
+            Some(6),
+            None,
+        ),
+    ];
+    for (name, pieces, main, now) in cases {
+        let mut bytes = vec![0xFF, 0xD8];
+        pieces
+            .iter()
+            .for_each(|piece| bytes.extend_from_slice(piece));
+        // Every file closes on a scan and the end of the image.
+        bytes.extend_from_slice(&scan_data);
+        bytes.extend_from_slice(&[0xFF, 0xD9]);
+        assert_eq!(
+            orientation_read_whole(&bytes),
+            main,
+            "{name}: main's reader"
+        );
+        assert_eq!(exif_orientation(&bytes), now, "{name}");
+        // Cut anywhere, the file reads no orientation, or the one
+        // it reads whole, and the walk never reads past the end.
+        for cut in 0..bytes.len() {
+            let read = exif_orientation(&bytes[..cut]);
+            assert!(
+                read.is_none() || read == now,
+                "{name}, cut at {cut}: {read:?}"
+            );
+        }
+    }
+    // A segment whose length runs past the end of the file.
+    let mut past = vec![0xFF, 0xD8, 0xFF, 0xE1, 0xFF, 0xF0];
+    past.extend_from_slice(b"Exif\0\0");
+    past.extend_from_slice(&orientation_tiff(true, 6));
+    assert_eq!(exif_orientation(&past), None);
+    assert_eq!(orientation_read_whole(&past), None);
+}
