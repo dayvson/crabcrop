@@ -72,6 +72,16 @@ pub fn decode_image(bytes: &[u8]) -> Result<DynamicImage, EngineError> {
     }
     let screened = crate::avif::screen(bytes)?;
     let bytes: &[u8] = &screened;
+    let format = image::guess_format(bytes).ok();
+    // A JPEG's header is read once (issue #804), by the decoder
+    // that decodes it ([`read_jpeg_header`]): the size probed
+    // below, the coefficients charged and the direct decode all
+    // come from that reading. Three readings, each building the
+    // file's Huffman tables, were a fifth of a small JPEG's render.
+    let jpeg = match format {
+        Some(image::ImageFormat::Jpeg) => read_jpeg_header(bytes),
+        _ => None,
+    };
     // An AVIF's declared size was checked against the decode
     // limits in the screen, from its `ispe` property, so the
     // dimension probe here would only re-run the decoder it
@@ -79,12 +89,18 @@ pub fn decode_image(bytes: &[u8]) -> Result<DynamicImage, EngineError> {
     // and checked in our own code, because decoder adherence to
     // `max_alloc` varies by format; a probe failure is not fatal
     // (some valid files have headers the probe cannot read), the
-    // limited decode behind it is the second line.
-    if !matches!(image::guess_format(bytes), Ok(image::ImageFormat::Avif)) {
-        let probe = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format();
-        if let Ok(probe) = probe
-            && let Ok((width, height)) = probe.into_dimensions()
-        {
+    // limited decode behind it is the second line. A JPEG header
+    // the decoder read gives the size the probe would: the probe
+    // reads it with the same zune-jpeg reader and no size limit.
+    if format != Some(image::ImageFormat::Avif) {
+        let size = match &jpeg {
+            Some(zune) => zune.dimensions().map(|(w, h)| (w as u32, h as u32)),
+            None => image::ImageReader::new(Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()
+                .and_then(|probe| probe.into_dimensions().ok()),
+        };
+        if let Some((width, height)) = size {
             check_decoded_dimensions(width as u64, height as u64)?;
             if width as u64 * height as u64 * 4 > MAX_DECODE_ALLOC {
                 return Err(EngineError::Decode(format!(
@@ -103,15 +119,19 @@ pub fn decode_image(bytes: &[u8]) -> Result<DynamicImage, EngineError> {
     // below (the probe above has already enforced the
     // dimension and allocation budgets). Any fast-path failure
     // falls through to the generic decode, so corrupt or exotic
-    // files get the generic decode's error behavior.
-    match image::guess_format(bytes) {
-        Ok(image::ImageFormat::Jpeg) => {
-            check_jpeg_coefficients(bytes)?;
-            if let Some(img) = decode_jpeg_direct(bytes) {
-                return Ok(img);
+    // files get the generic decode's error behavior. A JPEG
+    // header the direct decoder cannot read is left to the
+    // generic decode, as its own reading would have left it.
+    match format {
+        Some(image::ImageFormat::Jpeg) => {
+            if let Some(zune) = jpeg {
+                check_jpeg_coefficients(bytes, &zune)?;
+                if let Some(img) = decode_jpeg_direct(zune) {
+                    return Ok(img);
+                }
             }
         }
-        Ok(image::ImageFormat::WebP) => {
+        Some(image::ImageFormat::WebP) => {
             if let Some(img) = decode_webp_direct(bytes) {
                 return Ok(img);
             }
@@ -247,20 +267,38 @@ fn declared_size(bytes: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
+/// The zune-jpeg decoder [`decode_jpeg_direct`] decodes with.
+type ZuneJpeg<'a> = zune_jpeg::JpegDecoder<Cursor<&'a [u8]>>;
+
+/// A JPEG's header, read by the decoder [`decode_jpeg_direct`]
+/// decodes with, under [`zune_jpeg_options`] (issue #804).
+/// `None` where that decoder cannot read it: [`decode_image`]
+/// then probes the file through the image crate and leaves it to
+/// the generic decode, as before. The probe reads the header with
+/// the same zune-jpeg reader, its sides unlimited: one these
+/// options read, the probe reads to the same size, and one past
+/// the decode dimension it reads where this does not, so the
+/// probe still refuses it in our words.
+fn read_jpeg_header(bytes: &[u8]) -> Option<ZuneJpeg<'_>> {
+    let mut decoder =
+        zune_jpeg::JpegDecoder::new_with_options(Cursor::new(bytes), zune_jpeg_options());
+    decoder.decode_headers().ok()?;
+    Some(decoder)
+}
+
 /// JPEG decode through zune-jpeg directly: the same decoder
 /// the image crate wraps, with the same options the wrapper
 /// uses, minus the wrapper's input copy, header pre-pass, and
 /// decode-into-buffer plumbing (measured about 28 percent
-/// faster at 2400x1600, byte-identical output). Restricted to
+/// faster at 2400x1600, byte-identical output). `decoder` has
+/// read the header ([`read_jpeg_header`]), which the decode
+/// goes on from rather than reading it again. Restricted to
 /// the YCbCr and RGB inputs the generic path also surfaces as
 /// Rgb8; grayscale, CMYK, and anything else returns None and
 /// keeps the generic path, as does any zune error (for
 /// example arithmetic-coded files zune cannot read).
-fn decode_jpeg_direct(bytes: &[u8]) -> Option<DynamicImage> {
+fn decode_jpeg_direct(mut decoder: ZuneJpeg<'_>) -> Option<DynamicImage> {
     use zune_core::colorspace::ColorSpace;
-    let mut decoder =
-        zune_jpeg::JpegDecoder::new_with_options(Cursor::new(bytes), zune_jpeg_options());
-    decoder.decode_headers().ok()?;
     match decoder.input_colorspace()? {
         ColorSpace::YCbCr | ColorSpace::RGB => {}
         _ => return None,
@@ -289,19 +327,14 @@ pub(in crate::engine) fn zune_jpeg_options() -> zune_core::options::DecoderOptio
 /// allocation budget: its frame, at four bytes a pixel as the
 /// probe in [`decode_image`] charges every still, and the
 /// coefficients it keeps beside the frame until its last scan
-/// ([`jpeg_coefficient_bytes`]). Both decodes that may follow,
-/// zune-jpeg's own and the image crate's around it, read the
-/// header as zune-jpeg reads it here. A header it cannot read is
-/// left to them, and they fail on it before they allocate.
-fn check_jpeg_coefficients(bytes: &[u8]) -> Result<(), EngineError> {
-    let mut zune = zune_jpeg::JpegDecoder::new_with_options(
-        zune_core::bytestream::ZCursor::new(bytes),
-        zune_jpeg_options(),
-    );
-    if zune.decode_headers().is_err() {
-        return Ok(());
-    }
-    let coefficients = jpeg_coefficient_bytes(bytes, &zune);
+/// ([`jpeg_coefficient_bytes`]). `zune` has read the header
+/// ([`read_jpeg_header`]): zune-jpeg's own decode goes on from
+/// that reading, and the image crate's, which may follow it,
+/// reads the header as zune-jpeg read it there. A header that
+/// reading refuses is not charged: both decodes fail on it
+/// before they allocate.
+fn check_jpeg_coefficients(bytes: &[u8], zune: &ZuneJpeg<'_>) -> Result<(), EngineError> {
+    let coefficients = jpeg_coefficient_bytes(bytes, zune);
     let Some((width, height)) = zune.dimensions() else {
         return Ok(());
     };

@@ -1765,3 +1765,297 @@ fn a_scaled_overlay_blends_as_it_did() {
     }
     assert_eq!(cases, 2 * 20 * 6 * 6 * 2);
 }
+
+/// [`decode_image`] of a JPEG as it was before issue #804: the
+/// image crate's dimension probe, the coefficient charge and the
+/// direct decode each read the header themselves.
+fn decode_jpeg_as_it_was(bytes: &[u8]) -> Result<DynamicImage, EngineError> {
+    use std::io::Cursor;
+    assert_eq!(
+        image::guess_format(bytes).ok(),
+        Some(image::ImageFormat::Jpeg)
+    );
+    let probe = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format();
+    if let Ok(probe) = probe
+        && let Ok((width, height)) = probe.into_dimensions()
+    {
+        check_decoded_dimensions(width as u64, height as u64)?;
+        if width as u64 * height as u64 * 4 > MAX_DECODE_ALLOC {
+            return Err(EngineError::Decode(format!(
+                "image dimensions {width}x{height} exceed the decode allocation limit"
+            )));
+        }
+    }
+    let mut zune = zune_jpeg::JpegDecoder::new_with_options(
+        zune_core::bytestream::ZCursor::new(bytes),
+        zune_jpeg_options(),
+    );
+    if zune.decode_headers().is_ok() {
+        let coefficients = jpeg_coefficient_bytes(bytes, &zune);
+        if let Some((width, height)) = zune.dimensions() {
+            let held = (width as u64 * height as u64 * 4).saturating_add(coefficients);
+            if coefficients > 0 && held > MAX_DECODE_ALLOC {
+                return Err(EngineError::Decode(format!(
+                    "JPEG {width}x{height} would hold {held} bytes with the coefficients it keeps \
+                     until its last scan, past the {MAX_DECODE_ALLOC} byte decode allocation limit"
+                )));
+            }
+        }
+    }
+    let direct = || {
+        use zune_core::colorspace::ColorSpace;
+        let mut decoder =
+            zune_jpeg::JpegDecoder::new_with_options(Cursor::new(bytes), zune_jpeg_options());
+        decoder.decode_headers().ok()?;
+        match decoder.input_colorspace()? {
+            ColorSpace::YCbCr | ColorSpace::RGB => {}
+            _ => return None,
+        }
+        let (width, height) = decoder.dimensions()?;
+        let pixels = decoder.decode().ok()?;
+        let buf = image::RgbImage::from_raw(width as u32, height as u32, pixels)?;
+        Some(DynamicImage::ImageRgb8(buf))
+    };
+    if let Some(img) = direct() {
+        return Ok(img);
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(bytes));
+    reader.limits(decode_limits());
+    reader
+        .with_guessed_format()
+        .map_err(|e| EngineError::Decode(e.to_string()))?
+        .decode()
+        .map_err(|e| EngineError::Decode(e.to_string()))
+}
+
+/// A JPEG of `width` by `height` from libjpeg-turbo at quality
+/// 85, with `set` choosing the rest; `channels` is 1 (gray), 3
+/// (RGB) or 4 (CMYK input).
+fn turbo_jpeg(
+    width: u32,
+    height: u32,
+    channels: usize,
+    set: impl FnOnce(&mut turbojpeg::Compressor),
+) -> Vec<u8> {
+    let pixels: Vec<u8> = (0..height)
+        .flat_map(|y| (0..width).map(move |x| (x, y)))
+        .flat_map(|(x, y)| (0..channels as u32).map(move |c| smooth(x, y, c)))
+        .collect();
+    let mut compressor = turbojpeg::Compressor::new().unwrap();
+    compressor.set_quality(85).unwrap();
+    set(&mut compressor);
+    compressor
+        .compress_to_vec(turbojpeg::Image {
+            pixels: pixels.as_slice(),
+            width: width as usize,
+            pitch: width as usize * channels,
+            height: height as usize,
+            format: match channels {
+                1 => turbojpeg::PixelFormat::GRAY,
+                3 => turbojpeg::PixelFormat::RGB,
+                _ => turbojpeg::PixelFormat::CMYK,
+            },
+        })
+        .unwrap()
+}
+
+/// `bytes` with the frame header's height and width set.
+fn with_declared_size(bytes: &[u8], width: u16, height: u16) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    let mut at = 2;
+    while out[at + 1] != 0xC0 && out[at + 1] != 0xC2 {
+        at += 2 + usize::from(u16::from_be_bytes([out[at + 2], out[at + 3]]));
+    }
+    out[at + 5..at + 7].copy_from_slice(&height.to_be_bytes());
+    out[at + 7..at + 9].copy_from_slice(&width.to_be_bytes());
+    out
+}
+
+#[test]
+fn a_jpeg_decodes_from_one_reading_of_its_header_as_it_did_from_three() {
+    // Issue #804: the dimension probe, the coefficient charge and
+    // the direct decode now share one reading of the header.
+    // Against the code that read it three times, on JPEGs of
+    // every layout and size, the repository's JPEG fixtures and
+    // fuzz seeds, sizes past each limit, and every truncation and
+    // many byte changes of small files: the same pixels, or the
+    // same refusal.
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut sources: Vec<(String, Vec<u8>)> = Vec::new();
+    for corpus in [
+        "tests/functional/corpus",
+        "fuzz/corpus/decode",
+        "fuzz/corpus/render",
+    ] {
+        let mut names: Vec<_> = std::fs::read_dir(dir.join(corpus))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        names.sort();
+        for path in names {
+            let bytes = std::fs::read(&path).unwrap();
+            if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                sources.push((path.display().to_string(), bytes));
+            }
+        }
+    }
+    sources.push((
+        "portrait".into(),
+        std::fs::read(dir.join("tests/fixtures/portrait.jpg")).unwrap(),
+    ));
+    use turbojpeg::{Colorspace, Subsamp};
+    let mut small = Vec::new();
+    for (w, h) in [
+        (1, 1),
+        (1, 37),
+        (37, 1),
+        (16, 16),
+        (17, 17),
+        (33, 17),
+        (75, 53),
+        (403, 299),
+    ] {
+        for subsamp in [
+            Subsamp::Sub2x2,
+            Subsamp::Sub2x1,
+            Subsamp::None,
+            Subsamp::Sub1x2,
+        ] {
+            small.push((
+                format!("{w}x{h} {subsamp:?}"),
+                turbo_jpeg(w, h, 3, |c| {
+                    c.set_subsamp(subsamp).unwrap();
+                }),
+            ));
+            small.push((
+                format!("{w}x{h} {subsamp:?} progressive"),
+                turbo_jpeg(w, h, 3, |c| {
+                    c.set_subsamp(subsamp).unwrap();
+                    c.set_progressive(true).unwrap();
+                }),
+            ));
+        }
+        small.push((
+            format!("{w}x{h} gray"),
+            turbo_jpeg(w, h, 1, |c| {
+                c.set_subsamp(Subsamp::Gray).unwrap();
+            }),
+        ));
+        small.push((
+            format!("{w}x{h} rgb"),
+            turbo_jpeg(w, h, 3, |c| {
+                c.set_subsamp(Subsamp::None).unwrap();
+                c.set_colorspace(Colorspace::RGB).unwrap();
+            }),
+        ));
+        for space in [Colorspace::CMYK, Colorspace::YCCK] {
+            small.push((
+                format!("{w}x{h} {space:?}"),
+                turbo_jpeg(w, h, 4, |c| {
+                    c.set_subsamp(Subsamp::None).unwrap();
+                    c.set_colorspace(space).unwrap();
+                }),
+            ));
+        }
+    }
+    // Declared sizes past the decode dimension and the
+    // allocation budget, an empty side, and, for a progressive
+    // file, past the coefficient charge: each refused before any
+    // decode, by the probe or the charge. A size within them all
+    // decodes what the scan holds.
+    let tiny = turbo_jpeg(16, 16, 3, |c| c.set_subsamp(Subsamp::Sub2x2).unwrap());
+    let tiny_progressive = turbo_jpeg(16, 16, 3, |c| {
+        c.set_subsamp(Subsamp::Sub2x2).unwrap();
+        c.set_progressive(true).unwrap();
+    });
+    let past = [
+        (20000, 8),
+        (8, 20000),
+        (16385, 1),
+        (16384, 16384),
+        (16000, 9000),
+        (0, 5),
+    ];
+    for (w, h) in past.into_iter().chain([(40, 24)]) {
+        sources.push((format!("declared {w}x{h}"), with_declared_size(&tiny, w, h)));
+    }
+    for (w, h) in past.into_iter().chain([(7000, 7000), (40, 24)]) {
+        sources.push((
+            format!("declared {w}x{h} progressive"),
+            with_declared_size(&tiny_progressive, w, h),
+        ));
+    }
+    // Truncations and byte changes all through small files of
+    // four layouts: the header, the tables and the scans.
+    let mut damaged = Vec::new();
+    for (name, bytes) in small.iter().filter(|(name, _)| {
+        [
+            "16x16 Sub2x2",
+            "16x16 Sub2x2 progressive",
+            "16x16 gray",
+            "16x16 CMYK",
+        ]
+        .contains(&name.as_str())
+    }) {
+        for end in (2..bytes.len()).step_by(4) {
+            damaged.push((format!("{name} cut at {end}"), bytes[..end].to_vec()));
+        }
+        for at in (2..bytes.len()).step_by(7) {
+            for value in [0x00, 0xFF, bytes[at].wrapping_add(1)] {
+                let mut changed = bytes.clone();
+                changed[at] = value;
+                damaged.push((format!("{name} byte {at} = {value:02X}"), changed));
+            }
+        }
+    }
+    sources.extend(small);
+    sources.extend(damaged);
+    let (mut decoded, mut refused) = (0, 0);
+    let mut refusals = std::collections::BTreeSet::new();
+    for (name, bytes) in &sources {
+        if !bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            continue;
+        }
+        match (decode_image(bytes), decode_jpeg_as_it_was(bytes)) {
+            (Ok(ours), Ok(theirs)) => {
+                assert!(same(&ours, &theirs), "{name}: other pixels");
+                decoded += 1;
+            }
+            (Err(ours), Err(theirs)) => {
+                assert_eq!(
+                    ours.to_string(),
+                    theirs.to_string(),
+                    "{name}: another refusal"
+                );
+                refusals.insert(ours.to_string());
+                refused += 1;
+            }
+            (ours, theirs) => panic!(
+                "{name}: {:?} where it was {:?}",
+                ours.map(|_| ()),
+                theirs.map(|_| ())
+            ),
+        }
+    }
+    eprintln!(
+        "{decoded} decoded the same, {refused} refused the same in {} words",
+        refusals.len()
+    );
+    // Each limit refused at least one file.
+    for (start, end) in [
+        ("image dimensions ", "px decode limit"),
+        ("image dimensions ", "decode allocation limit"),
+        ("JPEG ", "decode allocation limit"),
+    ] {
+        assert!(
+            refusals
+                .iter()
+                .any(|r| r.contains(start) && r.ends_with(end)),
+            "no refusal of {start:?}...{end:?}: {refusals:?}"
+        );
+    }
+    assert!(
+        decoded > 1000 && refused > 100,
+        "{decoded} decoded, {refused} refused"
+    );
+}
