@@ -639,6 +639,31 @@ pub(crate) fn check_webp_frame_sizes(bytes: &[u8], frames: u32) -> Result<(), En
     )))
 }
 
+/// Refuse a WebP that carries the chunks of an animation (an
+/// `ANIM` chunk, `ANMF` frames) while its VP8X header does not
+/// set the animation flag, after the walk hands it back and
+/// before the image crate's frame iterator steps it (see
+/// [`webp_anim::animation_chunks_undeclared`]). image-webp
+/// counts the ANMF chunks as the file's frames whatever the
+/// flag says and the iterator steps that count, but
+/// `read_frame` asserts the flag is set, so the iterator
+/// panics on its first step for such a file. The walk leaves
+/// it (its header read requires the flag) and the size check
+/// reads it as a still, so it is refused here, from its chunk
+/// headers alone. It runs after the decoder opens the file,
+/// so a file the decoder itself refuses keeps its error; the
+/// files it refuses are exactly the ones the decoder opened
+/// and the iterator would panic on.
+pub(crate) fn check_webp_animation_declared(bytes: &[u8]) -> Result<(), EngineError> {
+    if webp_anim::animation_chunks_undeclared(bytes) {
+        return Err(EngineError::Decode(
+            "WebP carries animation chunks but its VP8X header does not declare an animation"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse a decode that keeps `frames` frames of the animated
 /// WebP `header` describes when, with the two canvas-sized
 /// buffers a decoder holds beside them (see
@@ -790,7 +815,11 @@ impl From<AnimatedFormat> for ImageFormat {
 /// unusual or broken file gets the frames or the error it
 /// always got, except one with a frame whose stream codes another
 /// size than its header states, which is refused from the headers
-/// before the iterator decodes it (see [`check_webp_frame_sizes`]).
+/// before the iterator decodes it (see [`check_webp_frame_sizes`]),
+/// and one that carries the chunks of an animation without
+/// declaring it in its VP8X header, which the iterator panics
+/// on and is refused the same way (see
+/// [`check_webp_animation_declared`]).
 pub(in crate::engine) fn decode_webp_frames(
     bytes: &[u8],
     deadline: Option<std::time::Instant>,
@@ -805,6 +834,12 @@ pub(in crate::engine) fn decode_webp_frames(
     if let Some(frames) = webp_frames_through_libwebp(bytes, background, deadline) {
         return frames;
     }
+    // The walk hands back every file with the chunks of an
+    // animation but no animation flag declared, and the
+    // iterator panics on those; it gets none of them. The
+    // check runs after the decoder opens the file, so a file
+    // the decoder itself refuses keeps its error.
+    check_webp_animation_declared(bytes)?;
     // The walk hands back every file with a frame whose stream
     // codes another size than its header states; the iterator
     // gets none of them.

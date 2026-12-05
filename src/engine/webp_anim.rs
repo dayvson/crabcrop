@@ -203,6 +203,62 @@ pub(super) fn header(bytes: &[u8]) -> Option<Header> {
     })
 }
 
+/// Whether the file carries the chunks of an animation (an
+/// `ANIM` chunk or an `ANMF` frame) while its VP8X header does
+/// not set the animation flag. image-webp counts the ANMF
+/// chunks its container walk finds as the file's frames
+/// whatever the flag says, and the image crate's frame
+/// iterator steps that count, but image-webp's `read_frame`
+/// asserts the flag is set, so the iterator panics on its
+/// first step for such a file. The walk reads it as no
+/// animation at all (see [`header`], which requires the flag)
+/// and the size check reads it as a still, so no other guard
+/// sees the frames the iterator would step. The chunks are
+/// counted the way image-webp counts them: every chunk after
+/// the VP8X chunk, up to the RIFF size past it or the end of
+/// the bytes. A plain animation (the flag set) and a plain
+/// still (neither chunk) are both false, as is a file whose
+/// container does not parse this far.
+pub(super) fn animation_chunks_undeclared(bytes: &[u8]) -> bool {
+    if bytes.get(..4) != Some(b"RIFF") || bytes.get(8..12) != Some(b"WEBP") {
+        return false;
+    }
+    let Some(riff_size) = u32le(bytes, 4).and_then(|size| usize::try_from(size).ok()) else {
+        return false;
+    };
+    let Some((first, _, rounded)) = chunk_header(bytes, 12) else {
+        return false;
+    };
+    if &first != b"VP8X" {
+        return false;
+    }
+    let Some(flags) = bytes.get(20) else {
+        return false;
+    };
+    if flags & 0b0000_0010 != 0 {
+        return false;
+    }
+    let Some(mut at) = 20usize.checked_add(rounded) else {
+        return false;
+    };
+    let Some(end) = at.checked_add(riff_size.saturating_sub(12)) else {
+        return false;
+    };
+    while at < end {
+        let Some((fourcc, _, rounded)) = chunk_header(bytes, at) else {
+            break;
+        };
+        if &fourcc == b"ANIM" || &fourcc == b"ANMF" {
+            return true;
+        }
+        let Some(next) = at.checked_add(8).and_then(|at| at.checked_add(rounded)) else {
+            break;
+        };
+        at = next;
+    }
+    false
+}
+
 /// A frame whose stream codes another size than its header
 /// states, found by [`frame_of_another_size`].
 pub(super) struct SizeDisagreement {
