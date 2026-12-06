@@ -57,7 +57,40 @@ pub(crate) fn decode_limits() -> image::Limits {
 /// parser reserves what the boxes declare, ahead of every
 /// limit here. Public for the fuzz harness's decode target
 /// (issue #417).
+///
+/// Under an open decode buffer account (issue #833), the decode
+/// holds its working set before the decoder opens the file, the
+/// frame and one frame-sized buffer beside it, and once the
+/// image is decoded, twice what it holds in the layout the
+/// decoder chose, a 16-bit or float frame twice an 8-bit one's.
 pub fn decode_image(bytes: &[u8]) -> Result<DynamicImage, EngineError> {
+    let image = decode_image_held(bytes)?;
+    hold_still_bytes(image.as_bytes().len() as u64)?;
+    Ok(image)
+}
+
+/// Hold the working set of a still decoded at `width` x
+/// `height`, at four bytes a pixel as the decode limits charge
+/// it, in the open decode buffer account (issue #833): the frame
+/// and one frame-sized buffer beside it. After a decode, a frame
+/// is held beside a second one by a quarter turn of its EXIF
+/// orientation, a two-buffer colour conversion, a decoder's own
+/// buffer copied out (libwebp's still decode), a wide frame
+/// narrowed for an 8-bit output, or the first resample, whose
+/// output its own limits bound; never by more than one of them
+/// at a time.
+pub(in crate::engine) fn hold_still(width: u64, height: u64) -> Result<(), EngineError> {
+    hold_still_bytes(width.saturating_mul(height).saturating_mul(4))
+}
+
+/// [`hold_still`] for a frame of `frame` bytes.
+fn hold_still_bytes(frame: u64) -> Result<(), EngineError> {
+    super::hold_decode(frame.saturating_mul(2))
+}
+
+/// [`decode_image`] up to the decoded image: the limits, the
+/// holds before the decoder opens the file, and the decode.
+fn decode_image_held(bytes: &[u8]) -> Result<DynamicImage, EngineError> {
     // AVIF decoding is compiled in only with the avif-decode
     // feature (issue #141): dav1d is a C dependency the
     // default build does not carry. Name the way out rather
@@ -107,7 +140,10 @@ pub fn decode_image(bytes: &[u8]) -> Result<DynamicImage, EngineError> {
                     "image dimensions {width}x{height} exceed the decode allocation limit"
                 )));
             }
+            hold_still(width.into(), height.into())?;
         }
+    } else if let Some((width, height)) = crate::avif::declared_size(bytes) {
+        hold_still(width.into(), height.into())?;
     }
     // JPEG XL decodes with its frames held to the budget too,
     // which the image crate's hook cannot do (see decode_jxl).
@@ -141,7 +177,7 @@ pub fn decode_image(bytes: &[u8]) -> Result<DynamicImage, EngineError> {
             // animation. The frame the image crate decodes, that one
             // or the image of a still libwebp refuses, has its size
             // checked as the frame iterator's frames do.
-            check_webp_first_frame_budget(bytes)?;
+            super::hold_decode(check_webp_first_frame_budget(bytes)?)?;
             check_webp_frame_sizes(bytes, 1)?;
         }
         _ => {}
@@ -181,16 +217,23 @@ pub(crate) fn decode_source_image(
         let screened = crate::avif::screen(bytes)?;
         let worker_deadline =
             deadline.unwrap_or_else(|| std::time::Instant::now() + crate::svg::WORKER_TIMEOUT);
+        // The size the screen checked, from the `ispe` property;
+        // a 16-bit answer is held again once it has arrived.
+        if let Some((width, height)) = crate::avif::declared_size(&screened) {
+            hold_still(width.into(), height.into())?;
+        }
         if let Some(result) = crate::svg::decode_avif_in_worker(
             &screened,
             MAX_DECODE_DIMENSION,
             MAX_DECODE_ALLOC,
             worker_deadline,
         ) {
-            return result.map_err(|e| match e {
+            let image = result.map_err(|e| match e {
                 crate::svg::RenderError::TimedOut(_) if deadline.is_some() => EngineError::Timeout,
                 e => EngineError::Decode(e.to_string()),
-            });
+            })?;
+            hold_still_bytes(image.as_bytes().len() as u64)?;
+            return Ok(image);
         }
     }
     let _ = deadline;
@@ -238,6 +281,10 @@ pub(in crate::engine) fn decode_watermarks_within(
             if need > budget {
                 return Err(over(need));
             }
+            // The images stay decoded for the whole render, beside
+            // its source: they are held together, apart from what
+            // the decodes hold (issue #833).
+            super::hold_watermarks(need)?;
         }
         // An AVIF watermark decodes in the capped worker under
         // the request deadline, like the source (issue #522).
@@ -246,6 +293,7 @@ pub(in crate::engine) fn decode_watermarks_within(
         if held > budget {
             return Err(over(held));
         }
+        super::hold_watermarks(held)?;
         images.insert(url.clone(), image);
     }
     Ok(images)
@@ -353,19 +401,24 @@ pub(in crate::engine) fn zune_jpeg_options() -> zune_core::options::DecoderOptio
 /// reads the header as zune-jpeg read it there. A header that
 /// reading refuses is not charged: both decodes fail on it
 /// before they allocate.
+///
+/// The limit is the decode buffer budget's ceiling (issue #833):
+/// the budget's capacity under an open account, which then holds
+/// what the decode holds, and [`MAX_DECODE_ALLOC`] otherwise.
 fn check_jpeg_coefficients(bytes: &[u8], zune: &ZuneJpeg<'_>) -> Result<(), EngineError> {
     let coefficients = jpeg_coefficient_bytes(bytes, zune);
     let Some((width, height)) = zune.dimensions() else {
         return Ok(());
     };
     let held = (width as u64 * height as u64 * 4).saturating_add(coefficients);
-    if coefficients > 0 && held > MAX_DECODE_ALLOC {
+    let ceiling = super::decode_ceiling();
+    if coefficients > 0 && held > ceiling {
         return Err(EngineError::Decode(format!(
             "JPEG {width}x{height} would hold {held} bytes with the coefficients it keeps until \
-             its last scan, past the {MAX_DECODE_ALLOC} byte decode allocation limit"
+             its last scan, past the {ceiling} byte decode allocation limit"
         )));
     }
-    Ok(())
+    super::hold_decode(held)
 }
 
 /// The coefficients a JPEG's decode holds beside its frame, in
@@ -977,6 +1030,11 @@ pub(in crate::engine) fn decode_jxl(bytes: &[u8]) -> Result<DynamicImage, Engine
     if output.saturating_add(scratch) > remaining {
         return Err(limit(LimitErrorKind::InsufficientMemory));
     }
+    // The output, the samples made from it when they are wider
+    // than a byte, and a buffer beside the image afterwards
+    // (see [`hold_still`]), in the open decode buffer account
+    // (issue #833).
+    super::hold_decode(output.saturating_mul(2).saturating_add(scratch))?;
     // The decoder writes wider samples in native byte order and
     // wants each row aligned to the sample size, so the bytes
     // start at the first aligned offset of a slightly larger
@@ -1189,19 +1247,19 @@ pub(crate) fn probe_source(bytes: &[u8]) -> SourceProbe {
 /// yields `None`; re-encoding drops EXIF from outputs, so this read
 /// is the only place orientation exists.
 ///
-/// A JPEG's EXIF segment is found by [`jpeg_exif`], which stops at
-/// the first scan (issue #788); kamadak-exif reads the segment it
-/// finds, and every other container, as it always did.
+/// The EXIF stream is found where kamadak-exif's container reader
+/// finds it ([`exif_stream::exif_stream`]); a JPEG's by
+/// [`jpeg_exif`], which stops at the first scan (issue #788). The
+/// orientation is read from it as kamadak-exif reads it, by
+/// [`crate::color::tiff_orientation`], which allocates nothing and
+/// walks at most 64 IFDs holding 65,535 entries between them
+/// (issue #865); kamadak-exif kept every entry of every IFD it
+/// walked, and IFDs at distinct offsets may overlap. The reduced
+/// scale decode's first look at a JPEG reads the same way. A
+/// stream past those bounds, which no camera writes, has no
+/// orientation read.
 pub(crate) fn exif_orientation(bytes: &[u8]) -> Option<u32> {
-    let reader = exif::Reader::new();
-    let exif = if bytes.starts_with(&[0xFF, 0xD8]) {
-        reader.read_raw(jpeg_exif(bytes)?.to_vec()).ok()?
-    } else {
-        let mut cursor = std::io::Cursor::new(bytes);
-        reader.read_from_container(&mut cursor).ok()?
-    };
-    let field = exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?;
-    field.value.get_uint(0)
+    crate::color::tiff_orientation(&exif_stream::exif_stream(bytes)?)
 }
 
 /// The TIFF data of a JPEG's EXIF segment: the first APP1
@@ -1452,6 +1510,8 @@ fn is_video_container(bytes: &[u8]) -> bool {
     }
     bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && !is_heic(bytes)
 }
+
+mod exif_stream;
 
 #[cfg(test)]
 mod tests;

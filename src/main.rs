@@ -328,6 +328,10 @@ async fn run(
         config.fetch_timeout_secs,
         config.source_buffer_bytes / (1024 * 1024)
     );
+    boot_line!(
+        "decode buffer budget: {} MB",
+        config.decode_buffer_bytes / (1024 * 1024)
+    );
     boot_line!("{}", config.connections_line());
     boot_line!("configuration fingerprint: {}", state.config_fingerprint);
     // Credentials from the container endpoint (issue #709) are
@@ -878,6 +882,7 @@ fn build_state(config: &Config, stores: Stores) -> Result<AppState, ConfigError>
         ai_gate: Arc::new(crate::server::Gate::new(AI_GATE_PERMITS)),
         process_gate: Arc::new(crate::server::Gate::new(config.process_permits)),
         slow_gate: Arc::new(crate::server::Gate::new(config.slow_lane_permits)),
+        decode_budget: crate::engine::DecodeBudget::new(config.decode_buffer_bytes),
         ssim_target: config.ssim_target,
         avif_speed: config.avif_speed,
         avif_tiles: config.avif_tiles,
@@ -1156,13 +1161,24 @@ fn shutdown_signal() -> impl std::future::Future<Output = ()> {
 /// behind fill bytes, stray bytes or a stuffed zero between
 /// its segments, which now has them read, and a JPEG with
 /// several EXIF segments under `preserve`, which now has its
-/// first one copied, #855; and an 8-bit RGB source with a
+/// first one copied, #855; an 8-bit RGB source with a
 /// profile that converts (Display P3, Adobe RGB and the like)
 /// whose first operation, a resize, a `fit-in`, a crop to a
 /// fixed alignment or a `crop-rect` fused with its resize,
 /// leaves fewer pixels than it has, which is now converted to
 /// sRGB after that resample instead of before it, so its
-/// pixels change, #813).
+/// pixels change, #813; a source whose EXIF stores its
+/// orientation other than as one `SHORT`, or starts its main
+/// directory inside its header, whose copied orientation
+/// under `preserve` now says 1, and a JPEG whose EXIF stores
+/// it other than as one `SHORT`, or that kamadak-exif does
+/// not read whole, whose reduced-scale decode now goes by the
+/// orientation the decode turns by, #859; a blurred `pad`
+/// of a gray, 16-bit or float image whose resample frame
+/// passes the output byte limit, which rendered and is now
+/// refused, #834; and a source whose EXIF names more than 64
+/// directories, or more than 65,535 entries between them,
+/// which now renders as stored, #865).
 const RENDERING_VERSION: u32 = 10;
 
 /// Fingerprint the configuration that shapes rendered

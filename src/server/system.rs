@@ -104,6 +104,7 @@ pub(in crate::server) async fn metrics(
     ai_metrics(&mut out);
     request_log_metrics(&state, &mut out);
     source_buffer_metrics(&state, &mut out);
+    decode_buffer_metrics(&state, &mut out);
     source_lookup_metrics(&state, &mut out);
     tier_metrics(&state, &mut out);
     upload_metrics(&state, &mut out);
@@ -271,6 +272,28 @@ fn source_buffer_metrics(state: &AppState, out: &mut String) {
          # HELP crabcrop_source_buffer_capacity_bytes The source buffer budget.\n\
          # TYPE crabcrop_source_buffer_capacity_bytes gauge\n\
          crabcrop_source_buffer_capacity_bytes {}\n",
+        budget.in_use(),
+        budget.capacity()
+    );
+}
+
+/// Decode buffer budget occupancy for `/metrics` (issue #833):
+/// the decoded-image bytes renders and upload validations hold
+/// right now, against the configured budget, read live at
+/// scrape time. In use sitting at capacity while requests shed
+/// with `server_busy` is the signal to raise
+/// `CRABCROP_DECODE_BUFFER_MAX_MB`.
+fn decode_buffer_metrics(state: &AppState, out: &mut String) {
+    use std::fmt::Write as _;
+    let budget = &state.decode_budget;
+    let _ = write!(
+        out,
+        "# HELP crabcrop_decode_buffer_bytes Decoded image bytes renders and upload validations hold against the decode buffer budget.\n\
+         # TYPE crabcrop_decode_buffer_bytes gauge\n\
+         crabcrop_decode_buffer_bytes {}\n\
+         # HELP crabcrop_decode_buffer_capacity_bytes The decode buffer budget.\n\
+         # TYPE crabcrop_decode_buffer_capacity_bytes gauge\n\
+         crabcrop_decode_buffer_capacity_bytes {}\n",
         budget.in_use(),
         budget.capacity()
     );

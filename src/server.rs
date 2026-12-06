@@ -248,6 +248,13 @@ pub struct AppState {
     /// Overflow sheds with the same 503 semantics as the
     /// other gates; it never spills onto the process gate.
     pub slow_gate: Arc<Gate>,
+    /// The decode buffer budget (issue #833), from
+    /// `CRABCROP_DECODE_BUFFER_MAX_MB`: the decoded-image
+    /// bytes renders and upload validations hold, all of them
+    /// together. Each render's job and each upload validation
+    /// opens an account against it on its blocking thread (see
+    /// [`crate::engine::DecodeBudget::open`]).
+    pub decode_budget: crate::engine::DecodeBudget,
     /// SSIMULACRA2 target for verified `quality(auto)` encodes,
     /// from `CRABCROP_SSIM_TARGET`.
     pub ssim_target: f64,
@@ -553,6 +560,7 @@ impl std::fmt::Debug for AppState {
             ai_gate,
             process_gate,
             slow_gate,
+            decode_budget,
             ssim_target,
             avif_speed,
             avif_tiles,

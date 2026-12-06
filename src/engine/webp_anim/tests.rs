@@ -870,6 +870,90 @@ fn a_bitstream_of_another_size_than_its_frame_is_refused() {
     }
 }
 
+/// A WebP that carries the chunks of an animation (an `ANIM`
+/// chunk and one `ANMF` frame) with the frame's own `VP8 `
+/// chunk repeated at the top level, coding the size the canvas
+/// states: the still image-webp takes the file for, beside the
+/// frame it counts. `declared` sets the VP8X animation flag,
+/// which makes the same chunks a plain animation.
+fn undeclared_animation(declared: bool) -> Vec<u8> {
+    let pixels: Vec<u8> = (0..8 * 6)
+        .flat_map(|i| [(i % 251) as u8, 90, 160, 255])
+        .collect();
+    let bitstream = encode_still(&pixels, 8, 6, Coding::Lossy, settings(75.0));
+    let frame = TestFrame {
+        x: 0,
+        y: 0,
+        width: 8,
+        height: 6,
+        duration: 40,
+        blend: true,
+        dispose: false,
+        bitstream: bitstream.clone(),
+    };
+    let mut vp8x = vec![if declared { 0x02 } else { 0x00 }, 0, 0, 0];
+    vp8x.extend_from_slice(&u24_le(7));
+    vp8x.extend_from_slice(&u24_le(5));
+    let [r, g, b, a] = BACKGROUND;
+    let mut anim = vec![b, g, r, a];
+    anim.extend_from_slice(&0u16.to_le_bytes());
+    let mut file = b"RIFF\0\0\0\0WEBP".to_vec();
+    file.extend_from_slice(&riff_chunk(b"VP8X", &vp8x));
+    file.extend_from_slice(&riff_chunk(b"ANIM", &anim));
+    file.extend_from_slice(&frame.anmf());
+    file.extend_from_slice(&bitstream);
+    let riff_size = (file.len() - 8) as u32;
+    file[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    file
+}
+
+#[test]
+fn animation_chunks_undeclared_reads_the_container() {
+    // The file and its declared twin.
+    assert!(animation_chunks_undeclared(&undeclared_animation(false)));
+    assert!(!animation_chunks_undeclared(&undeclared_animation(true)));
+    // A plain animation declares itself, and a plain still (a
+    // VP8X chunk with neither chunk after it, or no VP8X chunk
+    // at all) carries nothing to declare.
+    assert!(!animation_chunks_undeclared(&three_frame_file(
+        &three_frames()
+    )));
+    let pixels: Vec<u8> = (0..4 * 4).flat_map(|_| [7, 8, 9, 255]).collect();
+    let still = encode_still(&pixels, 4, 4, Coding::Lossy, settings(75.0));
+    let mut file = b"RIFF\0\0\0\0WEBP".to_vec();
+    file.extend_from_slice(&still);
+    let riff_size = (file.len() - 8) as u32;
+    file[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    assert!(!animation_chunks_undeclared(&file));
+    // Containers that do not parse this far are not the shape.
+    assert!(!animation_chunks_undeclared(b""));
+    assert!(!animation_chunks_undeclared(b"RIFF\0\0\0\0WEBP"));
+    assert!(!animation_chunks_undeclared(
+        &undeclared_animation(false)[..30]
+    ));
+}
+
+#[test]
+fn an_animation_without_the_flag_is_refused_before_the_iterator() {
+    let bytes = undeclared_animation(false);
+    // The walk hands the file back: its header read requires
+    // the flag the file leaves clear.
+    assert!(falls_back(&bytes));
+    // The image crate's iterator panics on it: it steps the
+    // ANMF frame image-webp counted, into a `read_frame` that
+    // asserts the flag is set. That panic is what the refusal
+    // below stands in front of.
+    assert!(matches!(outcome(|| by_image_crate(&bytes)), Outcome::Panic));
+    // The engine refuses the file from its chunk headers.
+    let Err(EngineError::Decode(why)) = decode_webp_frames(&bytes, None) else {
+        panic!("the undeclared animation decoded");
+    };
+    assert!(why.contains("does not declare an animation"), "{why}");
+    // The declared twin is a plain one-frame animation.
+    let declared = undeclared_animation(true);
+    assert_eq!(decode_webp_frames(&declared, None).unwrap().len(), 1);
+}
+
 /// A frame's bitstream chunks (`VP8 `, `ALPH` then `VP8 `, or
 /// `VP8L`) with `width` by `height` written into the stream's
 /// header in place of the size it codes. The rest of the stream

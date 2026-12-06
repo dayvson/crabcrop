@@ -365,6 +365,22 @@ pub(crate) fn resize_to_fill(
         .unwrap_or_else(|| img.resize_to_fill(nwidth, nheight, kernel.filter()))
 }
 
+/// The frame the image crate builds between the two passes of
+/// its resize of a `width` x `height` image to `size` (issue
+/// #834): it scales the height first, at the image's own
+/// width, into four `f32` channels (16 bytes a pixel) whatever
+/// the image's layout, then scales the width of that frame.
+/// `None` where the crate builds no such frame: for an image
+/// with no pixels, and for a `size` equal to the image's own,
+/// which it copies.
+pub(crate) fn crate_resize_intermediate(
+    (width, height): (u32, u32),
+    size: (u32, u32),
+) -> Option<(u32, u32)> {
+    let resamples = width != 0 && height != 0 && size != (width, height);
+    resamples.then_some((width, size.1))
+}
+
 /// Whether [`resize_to_fill`] computes only the box it keeps
 /// of an image in `layout`, rather than the crate's whole
 /// cover: RGB8 and RGBA8, the layouts `image_window`
@@ -373,7 +389,9 @@ pub(crate) fn resize_to_fill(
 /// engine's 16384 px a side make, or for weights past
 /// `WEIGHT_LIMIT`, which these kernels never make. A blurred
 /// pad holds the whole cover of every other layout to the
-/// engine's byte budget before it builds it (issue #784).
+/// engine's byte budget before it builds it (issue #784), and
+/// the frame the crate builds on the way to it too (see
+/// [`crate_resize_intermediate`]).
 pub(crate) fn fills_by_window(layout: image::ColorType) -> bool {
     matches!(layout, image::ColorType::Rgb8 | image::ColorType::Rgba8)
 }

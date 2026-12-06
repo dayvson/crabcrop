@@ -326,8 +326,12 @@ pub(in crate::engine) fn in_index_order<T: Send>(
 /// RGBA bytes, so a small file cannot expand into gigabytes
 /// of frames. The pixel budget alone is not a memory bound:
 /// at its 100M-pixel cap the retained frames are 400 MiB,
-/// well past the 256 MiB allocation budget every still
-/// decode honors. The request's `deadline` is checked before
+/// past the 256 MiB allocation budget every still decode
+/// honors. Under an open decode buffer account (issue #833)
+/// the retained bytes are held to the budget's capacity
+/// instead ([`super::decode_ceiling`]), and held in the
+/// account as they grow, where the headers did not hold them
+/// before the first frame. The request's `deadline` is checked before
 /// each frame decodes, so a long animation stops with
 /// [`EngineError::Timeout`] at the deadline instead of
 /// decoding on to its last frame. Errors when the source is
@@ -341,6 +345,7 @@ pub(in crate::engine) fn collect_frames(
     let mut collected: Option<Frames> = None;
     let mut total_pixels: u64 = 0;
     let mut total_bytes: u64 = 0;
+    let ceiling = super::decode_ceiling();
     loop {
         state::check_deadline(deadline)?;
         let Some(frame) = frames.next() else {
@@ -360,11 +365,12 @@ pub(in crate::engine) fn collect_frames(
             )));
         }
         total_bytes += frame_pixels * 4;
-        if total_bytes > MAX_DECODE_ALLOC {
+        if total_bytes > ceiling {
             return Err(EngineError::Decode(format!(
-                "{format} frames exceed the {MAX_DECODE_ALLOC} byte decode allocation limit"
+                "{format} frames exceed the {ceiling} byte decode allocation limit"
             )));
         }
+        super::hold_decode(total_bytes)?;
         match &mut collected {
             None => {
                 collected = Some(Frames {
@@ -463,11 +469,14 @@ impl IntoIterator for Frames {
 /// the request's deadline (see [`collect_frames`]). The frames
 /// are composited by rows ([`gif_anim`], issue #789), the image
 /// crate's frame iterator ported, so they are the iterator's.
+/// Under an open decode buffer account (issue #833), the
+/// working set the descriptors declare is held before the
+/// decoder opens the file.
 pub(in crate::engine) fn decode_gif_frames(
     bytes: &[u8],
     deadline: Option<std::time::Instant>,
 ) -> Result<Frames, EngineError> {
-    check_gif_frame_budget(bytes)?;
+    super::hold_decode(check_gif_frame_budget(bytes)?)?;
     let frames = gif_anim::GifFrames::new(Cursor::new(bytes), decode_limits())
         .map_err(|e| EngineError::Decode(e.to_string()))?;
     collect_frames(frames, "GIF", deadline)
@@ -489,16 +498,23 @@ pub(in crate::engine) fn decode_gif_frames(
 /// [`is_animated_gif`] does. A file the walk cannot read to its
 /// end is left to the decoder, which stops at the same point
 /// with its own error, past only frames counted here.
-pub(in crate::engine) fn check_gif_frame_budget(bytes: &[u8]) -> Result<(), EngineError> {
+///
+/// Answers the bytes the decode holds at most: the frames it
+/// keeps, the screen it composites onto and the copy of it each
+/// frame takes, and the largest frame at its declared size; 0
+/// for a file the walk cannot open.
+pub(in crate::engine) fn check_gif_frame_budget(bytes: &[u8]) -> Result<u64, EngineError> {
     let mut options = gif::DecodeOptions::new();
     options.skip_frame_decoding(true);
     let Ok(mut decoder) = options.read_info(bytes) else {
-        return Ok(());
+        return Ok(0);
     };
     let screen = u64::from(decoder.width()) * u64::from(decoder.height());
+    let ceiling = super::decode_ceiling();
     let mut frames: usize = 0;
     let mut total_pixels: u64 = 0;
     let mut kept_bytes: u64 = 0;
+    let mut largest: u64 = 0;
     while let Ok(Some(frame)) = decoder.next_frame_info() {
         frames += 1;
         if frames > MAX_ANIMATED_FRAMES {
@@ -507,6 +523,7 @@ pub(in crate::engine) fn check_gif_frame_budget(bytes: &[u8]) -> Result<(), Engi
             )));
         }
         let declared = u64::from(frame.width) * u64::from(frame.height);
+        largest = largest.max(declared);
         total_pixels += screen.max(declared);
         if total_pixels > MAX_ANIMATED_PIXELS {
             return Err(EngineError::Decode(format!(
@@ -514,17 +531,19 @@ pub(in crate::engine) fn check_gif_frame_budget(bytes: &[u8]) -> Result<(), Engi
             )));
         }
         // Each frame comes back composited onto the screen, and the
-        // collector charges the bytes it keeps against
-        // MAX_DECODE_ALLOC, so the screen's bytes per frame are
-        // charged here too, before any frame decodes.
+        // collector charges the bytes it keeps against the decode
+        // ceiling, so the screen's bytes per frame are charged here
+        // too, before any frame decodes.
         kept_bytes += screen * 4;
-        if kept_bytes > MAX_DECODE_ALLOC {
+        if kept_bytes > ceiling {
             return Err(EngineError::Decode(format!(
-                "GIF frames exceed the {MAX_DECODE_ALLOC} byte decode allocation limit"
+                "GIF frames exceed the {ceiling} byte decode allocation limit"
             )));
         }
     }
-    Ok(())
+    Ok(kept_bytes
+        .saturating_add(screen.saturating_mul(8))
+        .saturating_add(largest.saturating_mul(4)))
 }
 
 /// Charge an animated WebP's frames to the animation budgets
@@ -536,9 +555,13 @@ pub(in crate::engine) fn check_gif_frame_budget(bytes: &[u8]) -> Result<(), Engi
 /// as the collector charges the frames it retains; the walk and
 /// the image crate's decoder each hold a canvas-sized working
 /// buffer and the frame they decode beside the frames they keep,
-/// so the canvas is charged against [`MAX_DECODE_ALLOC`] at four
-/// bytes a pixel, alone and as many times as there are frames
-/// and two more. The image crate's WebP decoder enforces only
+/// so the canvas is charged at four bytes a pixel, alone against
+/// [`MAX_DECODE_ALLOC`], and as many times as there are frames
+/// and two more against the decode ceiling
+/// ([`super::decode_ceiling`]: the decode buffer budget's
+/// capacity under an open account, issue #833, and
+/// [`MAX_DECODE_ALLOC`] otherwise). The image crate's WebP
+/// decoder enforces only
 /// the per-axis dimension limit, not the allocation budget, so
 /// without this charge an over-budget canvas would be allocated
 /// before the collector could refuse it. The canvas and the
@@ -547,9 +570,12 @@ pub(in crate::engine) fn check_gif_frame_budget(bytes: &[u8]) -> Result<(), Engi
 /// pixels it allocates. A container that does not parse this
 /// far states no canvas; the decoder then opens it and fails
 /// before it allocates a canvas.
-pub(in crate::engine) fn check_webp_frame_budget(bytes: &[u8]) -> Result<(), EngineError> {
+///
+/// Answers the bytes the decode holds at most, 0 where the
+/// header states no canvas (see [`check_webp_held`]).
+pub(in crate::engine) fn check_webp_frame_budget(bytes: &[u8]) -> Result<u64, EngineError> {
     let Some(header) = webp_anim::header(bytes) else {
-        return Ok(());
+        return Ok(0);
     };
     // A canvas past the per-axis dimension limit is refused by the
     // image crate's decoder (`set_limits` in `open_webp_animation`)
@@ -558,7 +584,7 @@ pub(in crate::engine) fn check_webp_frame_budget(bytes: &[u8]) -> Result<(), Eng
     // admits and would then allocate past the allocation budget it
     // does not enforce.
     if header.width > MAX_DECODE_DIMENSION || header.height > MAX_DECODE_DIMENSION {
-        return Ok(());
+        return Ok(0);
     }
     let canvas = u64::from(header.width) * u64::from(header.height);
     if canvas.saturating_mul(4) > MAX_DECODE_ALLOC {
@@ -574,13 +600,14 @@ pub(in crate::engine) fn check_webp_frame_budget(bytes: &[u8]) -> Result<(), Eng
         )));
     }
     // The collector keeps every frame at the canvas's size and
-    // charges the bytes it keeps against MAX_DECODE_ALLOC, frame by
-    // frame. Charging that total here refuses, before any frame
+    // charges the bytes it keeps against the decode ceiling, frame
+    // by frame. Charging that total here refuses, before any frame
     // decodes, exactly the animations the collector would refuse
     // partway through.
-    if total_pixels.saturating_mul(4) > MAX_DECODE_ALLOC {
+    let ceiling = super::decode_ceiling();
+    if total_pixels.saturating_mul(4) > ceiling {
         return Err(EngineError::Decode(format!(
-            "WebP frames exceed the {MAX_DECODE_ALLOC} byte decode allocation limit"
+            "WebP frames exceed the {ceiling} byte decode allocation limit"
         )));
     }
     // While its last frame decodes, the image crate's iterator
@@ -603,10 +630,11 @@ pub(in crate::engine) fn check_webp_frame_budget(bytes: &[u8]) -> Result<(), Eng
 /// does, beside the frame it decodes and the buffer it hands
 /// back, so it is charged as a one-frame animation. The canvas
 /// is held to the dimension and allocation limits by the probe
-/// ahead of that decode.
-pub(in crate::engine) fn check_webp_first_frame_budget(bytes: &[u8]) -> Result<(), EngineError> {
+/// ahead of that decode. Answers the bytes that decode holds at
+/// most, as [`check_webp_frame_budget`] does.
+pub(in crate::engine) fn check_webp_first_frame_budget(bytes: &[u8]) -> Result<u64, EngineError> {
     let Some(header) = webp_anim::header(bytes) else {
-        return Ok(());
+        return Ok(0);
     };
     check_webp_held(&header, header.frames.min(1))
 }
@@ -639,26 +667,56 @@ pub(crate) fn check_webp_frame_sizes(bytes: &[u8], frames: u32) -> Result<(), En
     )))
 }
 
+/// Refuse a WebP that carries the chunks of an animation (an
+/// `ANIM` chunk, `ANMF` frames) while its VP8X header does not
+/// set the animation flag, after the walk hands it back and
+/// before the image crate's frame iterator steps it (see
+/// [`webp_anim::animation_chunks_undeclared`]). image-webp
+/// counts the ANMF chunks as the file's frames whatever the
+/// flag says and the iterator steps that count, but
+/// `read_frame` asserts the flag is set, so the iterator
+/// panics on its first step for such a file. The walk leaves
+/// it (its header read requires the flag) and the size check
+/// reads it as a still, so it is refused here, from its chunk
+/// headers alone. It runs after the decoder opens the file,
+/// so a file the decoder itself refuses keeps its error; the
+/// files it refuses are exactly the ones the decoder opened
+/// and the iterator would panic on.
+pub(crate) fn check_webp_animation_declared(bytes: &[u8]) -> Result<(), EngineError> {
+    if webp_anim::animation_chunks_undeclared(bytes) {
+        return Err(EngineError::Decode(
+            "WebP carries animation chunks but its VP8X header does not declare an animation"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse a decode that keeps `frames` frames of the animated
 /// WebP `header` describes when, with the two canvas-sized
 /// buffers a decoder holds beside them (see
-/// [`check_webp_frame_budget`]), it would hold more than
-/// [`MAX_DECODE_ALLOC`]. A file with no frames allocates no
-/// canvas, and its decode refuses it.
-fn check_webp_held(header: &webp_anim::Header, frames: u32) -> Result<(), EngineError> {
+/// [`check_webp_frame_budget`]), it would hold more than the
+/// decode ceiling ([`super::decode_ceiling`]), and otherwise
+/// answer what it holds. A file with no frames allocates no
+/// canvas, and its decode refuses it: it holds 0.
+fn check_webp_held(header: &webp_anim::Header, frames: u32) -> Result<u64, EngineError> {
+    if frames == 0 {
+        return Ok(0);
+    }
     let canvas = u64::from(header.width) * u64::from(header.height);
     let held = u64::from(frames)
         .saturating_add(2)
         .saturating_mul(canvas)
         .saturating_mul(4);
-    if frames > 0 && held > MAX_DECODE_ALLOC {
+    let ceiling = super::decode_ceiling();
+    if held > ceiling {
         return Err(EngineError::Decode(format!(
             "WebP decode of {frames} frames on a {}x{} canvas would hold {held} bytes, past the \
-             {MAX_DECODE_ALLOC} byte decode allocation limit",
+             {ceiling} byte decode allocation limit",
             header.width, header.height
         )));
     }
-    Ok(())
+    Ok(held)
 }
 
 /// The ANIM parameters of a WebP source: `(loop count,
@@ -790,7 +848,11 @@ impl From<AnimatedFormat> for ImageFormat {
 /// unusual or broken file gets the frames or the error it
 /// always got, except one with a frame whose stream codes another
 /// size than its header states, which is refused from the headers
-/// before the iterator decodes it (see [`check_webp_frame_sizes`]).
+/// before the iterator decodes it (see [`check_webp_frame_sizes`]),
+/// and one that carries the chunks of an animation without
+/// declaring it in its VP8X header, which the iterator panics
+/// on and is refused the same way (see
+/// [`check_webp_animation_declared`]).
 pub(in crate::engine) fn decode_webp_frames(
     bytes: &[u8],
     deadline: Option<std::time::Instant>,
@@ -798,13 +860,20 @@ pub(in crate::engine) fn decode_webp_frames(
     use image::AnimationDecoder;
     // Charge the canvas and the frame count from the headers
     // before either decoder opens the file, as the GIF path does
-    // (see [`check_webp_frame_budget`]). An over-budget canvas is
-    // refused here, never handed to the image crate's iterator.
-    check_webp_frame_budget(bytes)?;
+    // (see [`check_webp_frame_budget`]), and hold the working set
+    // they declare (issue #833). An over-budget canvas is refused
+    // here, never handed to the image crate's iterator.
+    super::hold_decode(check_webp_frame_budget(bytes)?)?;
     let (decoder, background) = open_webp_animation(bytes)?;
     if let Some(frames) = webp_frames_through_libwebp(bytes, background, deadline) {
         return frames;
     }
+    // The walk hands back every file with the chunks of an
+    // animation but no animation flag declared, and the
+    // iterator panics on those; it gets none of them. The
+    // check runs after the decoder opens the file, so a file
+    // the decoder itself refuses keeps its error.
+    check_webp_animation_declared(bytes)?;
     // The walk hands back every file with a frame whose stream
     // codes another size than its header states; the iterator
     // gets none of them.

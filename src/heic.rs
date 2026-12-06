@@ -904,6 +904,13 @@ pub(crate) fn decode_heic(bytes: &[u8]) -> Result<(DynamicImage, SourceMeta), En
     // see validate_decode_budget for why the decoder's own
     // checks do not cover this.
     validate_decode_budget(bytes)?;
+    // In the open decode buffer account (issue #833), before the
+    // decode: the decoder's planes, the RGBA frame made from them
+    // and the frame its orientation turns, each at most four
+    // bytes a pixel.
+    if let Some((width, height)) = probe_dimensions(bytes) {
+        hold_working_set(width, height)?;
+    }
     let mut img = oxideav_heif::decode_with(bytes, &decode_options()).map_err(decode_failed)?;
     // The colour the decoder assumed is only a default when the
     // file carries no nclx colr box; the bitstream's own word on
@@ -922,6 +929,9 @@ pub(crate) fn decode_heic(bytes: &[u8]) -> Result<(DynamicImage, SourceMeta), En
             "image dimensions {width}x{height} exceed the decode allocation limit"
         )));
     }
+    // Again at the size decoded, should the container have
+    // stated a smaller one.
+    hold_working_set(width, height)?;
     let rgba = img.try_to_rgba8().map_err(decode_failed)?;
     let buffer = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(width, height, rgba)
         .ok_or_else(|| decode_failed("decoded planes do not match the decoded size"))?;
@@ -948,6 +958,12 @@ pub(crate) fn decode_heic(bytes: &[u8]) -> Result<(DynamicImage, SourceMeta), En
         crate::color::sanitize_preserved_exif(tiff);
     }
     Ok((image, meta))
+}
+
+/// Hold what [`decode_heic`] holds at `width` x `height` in the
+/// open decode buffer account (issue #833).
+fn hold_working_set(width: u32, height: u32) -> Result<(), EngineError> {
+    crate::engine::hold_decode(u64::from(width) * u64::from(height) * 4 * 3)
 }
 
 /// The colour description the SPS VUI prescribes, when the

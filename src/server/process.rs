@@ -706,6 +706,7 @@ pub(in crate::server) async fn run_process(
     // inside its chunked encode loops and aborts chained
     // work promptly. The runner's own wait is bounded by
     // the deadline plus the grace bound (issue #322).
+    let decode_budget = state.decode_budget.clone();
     let handle = tokio::task::spawn_blocking(move || {
         // Every permit the run holds is accounted the
         // same way (issue #357): the lane permit and the
@@ -731,6 +732,11 @@ pub(in crate::server) async fn run_process(
         let _ai_permit = permits.ai;
         let _video_permit = permits.video;
         let _anim_permit = permits.anim;
+        // The job's decodes, the watermarks' included, hold
+        // their working sets in the decode buffer budget (issue
+        // #833) until the job finishes, a detached one too, as
+        // the permits above are held.
+        let _account = decode_budget.open(Some(deadline));
         let JobSource { bytes, share } = source;
         let providers = &*job.providers;
         let declared_refs: Vec<&dyn crate::ai::DetectionProvider> = providers

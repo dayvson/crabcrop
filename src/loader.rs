@@ -419,7 +419,8 @@ fn read_ahead_pool(capacity: usize, cap: u64) -> std::sync::Arc<tokio::sync::Sem
 /// received that much, and holds budget past its received
 /// bytes only while it keeps up (see [`BODY_GRANT`]). A
 /// local file reserves its size up front: a local read
-/// does not stall. Dropped
+/// does not stall. A full read sizes its buffer in step
+/// with the charge (see [`BodyCharge::make_room`]). Dropped
 /// before [`BodyCharge::finish`] (an error, or the load's
 /// timeout cancelling the read), it returns the part to
 /// the budget, so a failed load leaves the request holding
@@ -432,6 +433,9 @@ struct BodyCharge<'a> {
     /// arrives: its declared length, or the fetch cap when
     /// it declares none.
     length: usize,
+    /// Whether `length` is the body's own, a declared length
+    /// or a file's size, rather than the fetch cap.
+    sized: bool,
     /// What this body may hold before it must take more
     /// budget: its read-ahead, then its length, while it
     /// keeps up; what it has received once it falls behind.
@@ -444,6 +448,9 @@ struct BodyCharge<'a> {
     /// held while its grant is a read-ahead short of its
     /// length.
     slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// Whether the body fell behind (see [`BodyCharge::judge`])
+    /// and is charged as its bytes arrive.
+    behind: bool,
     finished: bool,
 }
 
@@ -460,14 +467,16 @@ struct Window {
 }
 
 impl<'a> BodyCharge<'a> {
-    fn new(charge: &'a SourceCharge, length: usize) -> Self {
+    fn new(charge: &'a SourceCharge, length: usize, sized: bool) -> Self {
         BodyCharge {
             charge,
             base: charge.bytes(),
             length,
+            sized,
             granted: 0,
             window: None,
             slot: None,
+            behind: false,
             finished: false,
         }
     }
@@ -489,7 +498,8 @@ impl<'a> BodyCharge<'a> {
             .and_then(|d| usize::try_from(d).ok())
             .map_or(cap, |d| d.min(cap));
         let ahead = length.min(BODY_READ_AHEAD);
-        let mut part = BodyCharge::new(charge, length);
+        let sized = declared.is_some_and(|d| d <= cap as u64);
+        let mut part = BodyCharge::new(charge, length, sized);
         if ahead < length {
             let permits = u32::try_from(ahead).map_err(|_| LoadError::Busy)?;
             let slot = charge.acquire(pool.clone(), permits).await;
@@ -508,7 +518,7 @@ impl<'a> BodyCharge<'a> {
     /// Start charging a local file of `total` bytes, its
     /// size reserved before any of it is read.
     async fn file(charge: &'a SourceCharge, total: usize) -> Result<BodyCharge<'a>, LoadError> {
-        let mut part = BodyCharge::new(charge, total);
+        let mut part = BodyCharge::new(charge, total, true);
         charge.grow_to(part.base.saturating_add(total)).await?;
         part.granted = total;
         Ok(part)
@@ -520,16 +530,16 @@ impl<'a> BodyCharge<'a> {
         self.window.map(|w| w.opened + BODY_GRANT)
     }
 
-    /// The next chunk of `resp`, an origin body that has
-    /// received `received` bytes so far, judging each window
-    /// that closes while the chunk is awaited.
+    /// The next chunk of `resp`, an origin body whose bytes
+    /// so far are in `body`, judging each window that closes
+    /// while the chunk is awaited.
     async fn next_chunk(
         &mut self,
         resp: &mut reqwest::Response,
-        received: usize,
+        body: &mut Vec<u8>,
     ) -> Result<Option<bytes::Bytes>, LoadError> {
         loop {
-            self.judge(received);
+            self.judge(body);
             let next = match self.window_closes() {
                 Some(closes) => match tokio::time::timeout_at(closes, resp.chunk()).await {
                     Ok(next) => next,
@@ -542,14 +552,16 @@ impl<'a> BodyCharge<'a> {
         }
     }
 
-    /// Judge the window once it has closed, the body having
-    /// received `received` bytes: a body that kept up opens
-    /// the next window; one that fell behind ends its grant
-    /// and from here holds what it has received.
-    fn judge(&mut self, received: usize) {
+    /// Judge the window once it has closed, the body's bytes
+    /// so far being in `body`: a body that kept up opens the
+    /// next window; one that fell behind ends its grant and
+    /// from here holds what it has received, in its charge
+    /// and in its buffer.
+    fn judge(&mut self, body: &mut Vec<u8>) {
         let Some(window) = self.window else {
             return;
         };
+        let received = body.len();
         let now = tokio::time::Instant::now();
         let elapsed = now.saturating_duration_since(window.opened);
         if elapsed < BODY_GRANT {
@@ -570,8 +582,10 @@ impl<'a> BodyCharge<'a> {
         } else {
             self.window = None;
             self.slot = None;
+            self.behind = true;
             self.granted = received;
             self.charge.shrink_to(self.base + received);
+            self.release_room(body);
         }
     }
 
@@ -603,6 +617,37 @@ impl<'a> BodyCharge<'a> {
         self.charge.grow_to(self.base + received).await?;
         self.granted = received;
         Ok(())
+    }
+
+    /// Make room in `body`, the buffer a full read keeps this
+    /// body's bytes in, for `received` bytes in all (issue
+    /// #819). A body whose length is known, declared or a
+    /// file's size, reserves what its charge grants in one
+    /// step while that grant stands: its read-ahead, then its
+    /// whole length, so the buffer ends at the body's length
+    /// rather than up to twice it, as growing by `Vec`
+    /// doubling left it, untrimmed. Any other body, one that
+    /// declares no length, has fallen behind or has passed
+    /// its length, grows its buffer as its bytes arrive, to
+    /// less than twice them.
+    fn make_room(&mut self, body: &mut Vec<u8>, received: usize) {
+        if self.sized && !self.behind && received <= self.length && body.capacity() < received {
+            body.reserve_exact(self.granted - body.len());
+        }
+    }
+
+    /// Give back the room `body` holds past its bytes, for a
+    /// body whose length is known (see
+    /// [`BodyCharge::make_room`]): once it falls behind and its
+    /// charge drops to the bytes it has received, and at its
+    /// end, so one that grew its buffer after falling behind,
+    /// or ran past its length, ends holding its bytes alone. A
+    /// body that declares no length keeps its buffer as it
+    /// grew.
+    fn release_room(&self, body: &mut Vec<u8>) {
+        if self.sized && body.capacity() > body.len() {
+            body.shrink_to_fit();
+        }
     }
 
     /// Keep exactly the `received` bytes of a complete body.
@@ -2042,7 +2087,7 @@ impl Loader {
         )
         .await?;
         let mut body = Vec::new();
-        while let Some(bytes) = part.next_chunk(&mut resp, body.len()).await? {
+        while let Some(bytes) = part.next_chunk(&mut resp, &mut body).await? {
             let received = body.len() + bytes.len();
             if received as u64 > self.max_bytes {
                 return Err(LoadError::TooLarge {
@@ -2050,8 +2095,10 @@ impl Loader {
                 });
             }
             part.cover(received).await?;
+            part.make_room(&mut body, received);
             body.extend_from_slice(&bytes);
         }
+        part.release_room(&mut body);
         part.finish(body.len());
         Ok(body)
     }
@@ -2103,7 +2150,7 @@ impl Loader {
                 break;
             }
             let chunk = match &mut part {
-                Some(part) => part.next_chunk(&mut resp, head.len()).await?,
+                Some(part) => part.next_chunk(&mut resp, &mut head).await?,
                 None => resp.chunk().await.map_err(map_request_error)?,
             };
             let Some(bytes) = chunk else {
@@ -2281,35 +2328,18 @@ impl Loader {
 
     /// The checks of a `file://` source that its text decides,
     /// which [`Loader::load_file`] runs before it touches the
-    /// filesystem: file sources are configured, the URL parses
-    /// and names no host but this one, and its decoded path
-    /// holds no NUL and no component that would leave the root.
-    /// Returns the root and the decoded path.
+    /// filesystem: file sources are configured, then the steps
+    /// of [`file_source_relative`] (the URL parses and names no
+    /// host but this one, and its decoded path holds no NUL and
+    /// no component that would leave the root). Returns the
+    /// root and the path below it.
     fn check_file_text(&self, url: &str) -> Result<(&PathBuf, String), LoadError> {
         let Some(root) = &self.sources.file_root else {
             return Err(LoadError::Forbidden(
                 "file sources are not configured".to_string(),
             ));
         };
-        let parsed = parse_source(url)?;
-        match parsed.host_str() {
-            None | Some("") | Some("localhost") => {}
-            Some(host) => {
-                return Err(LoadError::Forbidden(format!(
-                    "file source host {host} is not local"
-                )));
-            }
-        }
-        let decoded = percent_decode(parsed.path());
-        if decoded.contains('\0') {
-            return Err(LoadError::InvalidSource(
-                "invalid file source path".to_string(),
-            ));
-        }
-        if !file_source_path_stays_in_root(decoded.trim_start_matches('/')) {
-            return Err(LoadError::NotFound);
-        }
-        Ok((root, decoded))
+        Ok((root, file_source_relative(url)?))
     }
 
     /// [`Loader::load_file`], running `after_check` once the
@@ -2323,12 +2353,11 @@ impl Loader {
         after_check: impl FnOnce(),
     ) -> Result<LoadBody, LoadError> {
         use tokio::io::AsyncReadExt;
-        let (root, decoded) = self.check_file_text(url)?;
-        let relative = decoded.trim_start_matches('/');
+        let (root, relative) = self.check_file_text(url)?;
         // The path text itself is resolved, not a normal form
         // of it, so a trailing slash still asks for a
         // directory, as the filesystem reads it.
-        let canonical = tokio::fs::canonicalize(root.join(relative))
+        let canonical = tokio::fs::canonicalize(root.join(&relative))
             .await
             .map_err(|_| LoadError::NotFound)?;
         if !canonical.starts_with(root) {
@@ -2434,11 +2463,14 @@ impl Loader {
                 });
             }
             if let Some(part) = &mut part {
-                part.cover(body.len() + n).await?;
+                let received = body.len() + n;
+                part.cover(received).await?;
+                part.make_room(&mut body, received);
             }
             body.extend_from_slice(&buf[..n]);
         }
         if let Some(part) = part {
+            part.release_room(&mut body);
             part.finish(body.len());
         }
         Ok(LoadBody::Full(body))
@@ -2884,15 +2916,16 @@ pub(crate) fn fetched_form(url: &str) -> std::borrow::Cow<'_, str> {
 
 /// The path below the file root that [`Loader::load`] opens
 /// for the `file://` URL `url`, or the refusal it answers from
-/// the text alone: the steps `Loader::load_file_checked` takes
-/// before it resolves the path, through the same functions,
-/// and with its errors (a test holds the two to the same
+/// the text alone (issue #836): the steps
+/// `Loader::check_file_text` takes once file sources are
+/// configured, before the path is resolved, so a cache key
+/// built without a `Loader` and the load itself derive the
+/// path in one place (a test holds the two to the same
 /// answers). URL parsing drops a `localhost` host and resolves
 /// dot segments; the path is then decoded and its leading
 /// slashes trimmed.
 fn file_source_relative(url: &str) -> Result<String, LoadError> {
-    let parsed =
-        Url::parse(url).map_err(|e| LoadError::InvalidSource(format!("invalid url: {e}")))?;
+    let parsed = parse_source(url)?;
     match parsed.host_str() {
         None | Some("") | Some("localhost") => {}
         Some(host) => {
@@ -6137,6 +6170,104 @@ mod tests {
         assert_eq!(budget.in_use(), body.len());
         drop(charge);
         assert_eq!(budget.in_use(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_charged_body_of_known_length_ends_in_a_buffer_of_its_length() {
+        // Issue #819: a body whose length is known reserves
+        // its buffer in step with its charge, so it ends with
+        // a buffer of exactly its length, under the read-ahead
+        // and past it, from an origin and from a file. One
+        // that declares no length grows as it arrives, to less
+        // than twice its bytes. Each is charged its bytes.
+        let budget = SourceBudget::new(16 << 20);
+        let (base_dir, root) = make_file_tree();
+        let loader = Loader::new(8 << 20, Duration::from_secs(5))
+            .unwrap()
+            .with_sources(SourceConfig {
+                file_root: Some(root.clone()),
+                ..Default::default()
+            })
+            .with_source_budget(budget.clone());
+        for length in [100_000, 1_500_000, 3_000_001] {
+            let body = vec![7u8; length];
+            std::fs::write(root.join("known.bin"), &body).unwrap();
+            let declared = spawn_body_server(body.clone()).await;
+            let undeclared = spawn_server(Respond::Bytes(response(
+                "200 OK",
+                "Content-Type: image/png\r\n",
+                &body,
+            )))
+            .await;
+            for (url, known) in [
+                (format!("{declared}/a.png"), true),
+                ("file:///known.bin".to_string(), true),
+                (format!("{undeclared}/a.png"), false),
+            ] {
+                let charge = budget.charge(Duration::from_secs(1));
+                let got = loader
+                    .load_media_charged(
+                        &url,
+                        MediaAdmission::default(),
+                        &charge,
+                        &LoopEntries::default(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(got, body, "{url}");
+                assert_eq!(charge.bytes(), length, "{url}");
+                if known {
+                    assert_eq!(got.capacity(), length, "{url}");
+                } else {
+                    assert!(got.capacity() < 2 * length, "{url}: {}", got.capacity());
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn a_charged_body_that_falls_behind_and_resumes_ends_in_a_buffer_of_its_length() {
+        // A body of known length that falls behind is charged
+        // its bytes as they arrive and grows its buffer as they
+        // do (issue #819). Once it resumes and ends, the buffer
+        // is trimmed to its length, as a body that kept up ends:
+        // here 1,200,000 of 3,000,000 bytes, a pause of more
+        // than a window, then the rest.
+        let length = 3_000_000;
+        let body: Vec<u8> = (0..length).map(|i| i as u8).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sent = body.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {length}\r\n\r\n"
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(&sent[..1_200_000]).await;
+            sleep(BODY_GRANT * 2 + Duration::from_millis(500)).await;
+            let _ = socket.write_all(&sent[1_200_000..]).await;
+        });
+        let budget = SourceBudget::new(16 << 20);
+        let loader = Loader::new(8 << 20, Duration::from_secs(10))
+            .unwrap()
+            .with_source_budget(budget.clone());
+        let charge = budget.charge(Duration::from_secs(1));
+        let got = loader
+            .load_media_charged(
+                &format!("http://{addr}/a.png"),
+                MediaAdmission::default(),
+                &charge,
+                &LoopEntries::default(),
+            )
+            .await
+            .unwrap();
+        assert!(got == body);
+        assert_eq!(charge.bytes(), length);
+        assert_eq!(got.capacity(), length);
     }
 
     #[tokio::test]

@@ -8671,6 +8671,74 @@ fn webp_frame_cap_rejects_frame_bombs() {
     assert!(decode_webp_frames(&bomb, None).is_err());
 }
 
+/// A WebP built chunk by chunk: a VP8X header on a 1x1 canvas
+/// that leaves the animation flag clear, an `ANIM` chunk, one
+/// `ANMF` frame, and a top-level `VP8 ` chunk whose header
+/// codes the canvas size. The streams are headers only: every
+/// refusal this file meets comes from the container, before a
+/// bitstream is decoded.
+fn webp_with_undeclared_animation() -> Vec<u8> {
+    fn chunk(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            out.push(0);
+        }
+        out
+    }
+    // A VP8 keyframe header coding 1x1: frame tag, start code,
+    // then the 14-bit width and height.
+    let vp8_header = [0x00, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x01, 0x00, 0x01, 0x00];
+    let mut vp8x = vec![0x00, 0, 0, 0];
+    vp8x.extend_from_slice(&[0, 0, 0]);
+    vp8x.extend_from_slice(&[0, 0, 0]);
+    let mut frame = vec![0; 16];
+    frame[12] = 100; // the frame's duration, in its header's low byte
+    let mut anmf = frame;
+    anmf.extend_from_slice(&chunk(b"VP8 ", &vp8_header));
+    let mut file = b"RIFF\0\0\0\0WEBP".to_vec();
+    file.extend_from_slice(&chunk(b"VP8X", &vp8x));
+    file.extend_from_slice(&chunk(b"ANIM", &[0, 0, 0, 0, 0, 0]));
+    file.extend_from_slice(&chunk(b"ANMF", &anmf));
+    file.extend_from_slice(&chunk(b"VP8 ", &vp8_header));
+    let riff_size = (file.len() - 8) as u32;
+    file[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    file
+}
+
+#[test]
+fn a_webp_with_undeclared_animation_chunks_is_refused_not_panicked() {
+    // The file carries the chunks of an animation (an `ANIM`
+    // chunk, an `ANMF` frame) while its VP8X header leaves the
+    // animation flag clear. image-webp counts the frame and
+    // its frame iterator panics on it; every server entry point
+    // that routes the file to the frame decode refuses it from
+    // its chunk headers instead, and the still decode refuses
+    // it as it always did.
+    let bytes = webp_with_undeclared_animation();
+    let engine = Engine;
+    let answers: [Result<(), EngineError>; 3] = [
+        decode_webp_frames(&bytes, None).map(|_| ()),
+        validate_source_image(&bytes),
+        engine
+            .process(
+                &bytes,
+                &[size_op(Dimension::Pixels(1), Dimension::Pixels(1))],
+            )
+            .map(|_| ()),
+    ];
+    for answer in answers {
+        let err = answer.expect_err("the undeclared animation is refused");
+        assert!(
+            err.to_string().contains("does not declare an animation"),
+            "{err}"
+        );
+    }
+    assert!(decode_image(&bytes).is_err());
+}
+
 /// The same animation with its VP8X canvas declaring `w` x `h`:
 /// the frames stay where they are, so the file still parses as a
 /// `w` x `h` animation with the frames as sub-rectangles.
@@ -8921,6 +8989,57 @@ fn a_gif_past_the_kept_bytes_budget_is_refused_before_any_frame_decodes() {
     );
     // One such frame keeps 144 MB, inside the budget.
     assert!(check_gif_frame_budget(&small_frames_on_a_large_screen_gif(1, 6000, 6000)).is_ok());
+}
+
+#[test]
+fn under_a_decode_buffer_account_animations_are_held_to_its_capacity() {
+    // Issue #833. Two frames on a 4096x4097 WebP canvas hold four
+    // canvases, a row past 256 MiB, and four one-pixel frames on a
+    // 4500x4500 GIF screen keep 324 MB: both are refused at the
+    // fixed figure. Under an account they are held to the budget's
+    // capacity instead, and the checks answer what the decode
+    // holds: the WebP's four canvases; the GIF's four kept frames,
+    // its screen and the copy of it a frame takes, and its largest
+    // frame at its declared size. (The GIF decoder's own buffers,
+    // the screen and the copy, stay under its 256 MiB.)
+    let webp = with_webp_canvas(small_animated_webp(2), 4096, 4097);
+    let gif = small_frames_on_a_large_screen_gif(4, 4500, 4500);
+    assert!(check_webp_frame_budget(&webp).is_err());
+    assert!(check_gif_frame_budget(&gif).is_err());
+    let canvas: u64 = 4096 * 4097 * 4;
+    let screen: u64 = 4500 * 4500 * 4;
+    {
+        let budget = DecodeBudget::new(1 << 30);
+        let _account = budget.open(None);
+        assert_eq!(check_webp_frame_budget(&webp).unwrap(), 4 * canvas);
+        assert_eq!(check_gif_frame_budget(&gif).unwrap(), 6 * screen + 4);
+    }
+    // A budget past 256 MiB too small for them refuses them at
+    // its own capacity.
+    {
+        let budget = DecodeBudget::new(4 * canvas - 1);
+        let _account = budget.open(None);
+        let err = check_webp_frame_budget(&webp).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("past the {} byte", 4 * canvas - 1)),
+            "{err}"
+        );
+        let err = check_gif_frame_budget(&gif).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("exceed the {} byte", 4 * canvas - 1)),
+            "{err}"
+        );
+    }
+    // The decode holds what the check answers, before either
+    // decoder opens the file, and the frames it keeps as they
+    // arrive.
+    let small = with_webp_canvas(small_animated_webp(2), 64, 48);
+    let budget = DecodeBudget::new(1 << 30);
+    let _account = budget.open(None);
+    let frames = decode_webp_frames(&small, None).unwrap();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(budget.in_use(), 4 * 64 * 48 * 4);
+    assert_eq!(super::decode_budget::held(), 4 * 64 * 48 * 4);
 }
 
 #[test]
