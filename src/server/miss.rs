@@ -17,8 +17,8 @@ use super::admission::width_hint_ops;
 use super::meta::meta_document;
 use super::request::OwedRecord;
 use super::response::{
-    attach_cache_headers, busy_response, engine_error_response, error_response,
-    load_error_response, respond, sealed_or,
+    DECODE_BUDGET_BUSY, DECODE_BUDGET_RETRY_AFTER_SECS, attach_cache_headers, busy_response,
+    engine_error_response, error_response, load_error_response, respond, sealed_or,
 };
 use super::tiers::{DiskHandoff, populate_tiers};
 use super::{
@@ -733,6 +733,16 @@ async fn render_with_fallback(
                 StatusCode::GATEWAY_TIMEOUT,
                 "processing_timeout",
                 "processing timed out".to_string(),
+                accept,
+            )));
+        }
+        // Shed for decode buffer budget (issue #833): overload,
+        // answered as a full gate is, and no fault of the
+        // source, so no fallback.
+        Err(ProcessFailure::Engine(EngineError::Busy)) => {
+            return Err(Box::new(busy_response(
+                DECODE_BUDGET_BUSY,
+                DECODE_BUDGET_RETRY_AFTER_SECS,
                 accept,
             )));
         }

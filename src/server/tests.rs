@@ -6,6 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 mod cache_spellings;
+mod decode_budget;
 mod disk_hang;
 mod disk_scan;
 mod disk_stall;
@@ -248,6 +249,8 @@ fn test_state() -> AppState {
         anim_gate: Arc::new(Gate::new(1)),
         probe_gate: Arc::new(Gate::new(2)),
         slow_gate: Arc::new(Gate::new(2)),
+        // The default for the six lane permits above.
+        decode_budget: crate::engine::DecodeBudget::new(6 * 2 * crate::engine::MAX_DECODE_ALLOC),
         inflight: Arc::new(Inflight::default()),
         purge_guard: Arc::new(crate::cache::PurgeGuard::new()),
         background: Default::default(),
@@ -2727,6 +2730,12 @@ fn engine_error_cases() -> Vec<(EngineError, StatusCode, &'static str, String)> 
             "video frame extraction failed".to_string(),
         ),
         (
+            EngineError::Busy,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_busy",
+            "server busy: too many decoded images held in memory".to_string(),
+        ),
+        (
             EngineError::Pdf("a cause".to_string()),
             StatusCode::BAD_GATEWAY,
             "pdf_render_failed",
@@ -2779,18 +2788,24 @@ async fn operational_error_classes_carry_stable_codes() {
         assert_eq!(body["error"]["message"], message);
     }
     // The provenance outage class carries Retry-After in
-    // both modes, and only it among the engine classes
-    // (issue #467).
+    // both modes (issue #467), and so does a shed for decode
+    // buffer budget (issue #833), the only two among the
+    // engine classes.
     for accept in [None, Some("application/json")] {
         for (e, ..) in engine_error_cases() {
-            let outage = matches!(e, EngineError::ProvenanceUnavailable(_));
+            let expected = match e {
+                EngineError::ProvenanceUnavailable(_) => Some("30"),
+                EngineError::Busy => Some("1"),
+                _ => None,
+            };
             let resp = engine_error_response(e, accept);
             let retry = resp.headers().get(header::RETRY_AFTER);
-            if outage {
-                assert_eq!(retry.unwrap(), "30");
-            } else {
-                assert!(retry.is_none(), "{:?}", resp.status());
-            }
+            assert_eq!(
+                retry.map(|v| v.to_str().unwrap()),
+                expected,
+                "{:?}",
+                resp.status()
+            );
         }
     }
     // The shed class keeps its Retry-After in both
@@ -11923,6 +11938,9 @@ fn lane_test_state(
         process_timeout,
         process_gate: Arc::new(Gate::new(process_permits)),
         slow_gate: Arc::new(Gate::new(slow_permits)),
+        decode_budget: crate::engine::DecodeBudget::new(
+            (process_permits + slow_permits) as u64 * 2 * crate::engine::MAX_DECODE_ALLOC,
+        ),
         ..test_state()
     }
 }
@@ -18840,6 +18858,7 @@ async fn the_metrics_exposition_is_the_text_it_was_formatted_to() {
         .strip_prefix(requests.as_str())
         .unwrap_or_else(|| panic!("the exposition does not open with the counters:\n{scraped}"));
     let source_buffer = state.loader.source_budget().capacity();
+    let decode_buffer = state.decode_budget.capacity();
     let (_, lookup_slots) = state.loader.lookup_slots();
     let puts = SHARED_PUTS_AT_ONCE;
     let queue = crate::observe::QUEUE_BYTES;
@@ -18885,6 +18904,12 @@ crabcrop_source_buffer_bytes 0
 # HELP crabcrop_source_buffer_capacity_bytes The source buffer budget.
 # TYPE crabcrop_source_buffer_capacity_bytes gauge
 crabcrop_source_buffer_capacity_bytes {source_buffer}
+# HELP crabcrop_decode_buffer_bytes Decoded image bytes renders and upload validations hold against the decode buffer budget.
+# TYPE crabcrop_decode_buffer_bytes gauge
+crabcrop_decode_buffer_bytes 0
+# HELP crabcrop_decode_buffer_capacity_bytes The decode buffer budget.
+# TYPE crabcrop_decode_buffer_capacity_bytes gauge
+crabcrop_decode_buffer_capacity_bytes {decode_buffer}
 # HELP crabcrop_source_lookups_in_flight Source host lookups running now.
 # TYPE crabcrop_source_lookups_in_flight gauge
 crabcrop_source_lookups_in_flight 0

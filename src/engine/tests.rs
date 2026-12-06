@@ -8992,6 +8992,57 @@ fn a_gif_past_the_kept_bytes_budget_is_refused_before_any_frame_decodes() {
 }
 
 #[test]
+fn under_a_decode_buffer_account_animations_are_held_to_its_capacity() {
+    // Issue #833. Two frames on a 4096x4097 WebP canvas hold four
+    // canvases, a row past 256 MiB, and four one-pixel frames on a
+    // 4500x4500 GIF screen keep 324 MB: both are refused at the
+    // fixed figure. Under an account they are held to the budget's
+    // capacity instead, and the checks answer what the decode
+    // holds: the WebP's four canvases; the GIF's four kept frames,
+    // its screen and the copy of it a frame takes, and its largest
+    // frame at its declared size. (The GIF decoder's own buffers,
+    // the screen and the copy, stay under its 256 MiB.)
+    let webp = with_webp_canvas(small_animated_webp(2), 4096, 4097);
+    let gif = small_frames_on_a_large_screen_gif(4, 4500, 4500);
+    assert!(check_webp_frame_budget(&webp).is_err());
+    assert!(check_gif_frame_budget(&gif).is_err());
+    let canvas: u64 = 4096 * 4097 * 4;
+    let screen: u64 = 4500 * 4500 * 4;
+    {
+        let budget = DecodeBudget::new(1 << 30);
+        let _account = budget.open(None);
+        assert_eq!(check_webp_frame_budget(&webp).unwrap(), 4 * canvas);
+        assert_eq!(check_gif_frame_budget(&gif).unwrap(), 6 * screen + 4);
+    }
+    // A budget past 256 MiB too small for them refuses them at
+    // its own capacity.
+    {
+        let budget = DecodeBudget::new(4 * canvas - 1);
+        let _account = budget.open(None);
+        let err = check_webp_frame_budget(&webp).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("past the {} byte", 4 * canvas - 1)),
+            "{err}"
+        );
+        let err = check_gif_frame_budget(&gif).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("exceed the {} byte", 4 * canvas - 1)),
+            "{err}"
+        );
+    }
+    // The decode holds what the check answers, before either
+    // decoder opens the file, and the frames it keeps as they
+    // arrive.
+    let small = with_webp_canvas(small_animated_webp(2), 64, 48);
+    let budget = DecodeBudget::new(1 << 30);
+    let _account = budget.open(None);
+    let frames = decode_webp_frames(&small, None).unwrap();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(budget.in_use(), 4 * 64 * 48 * 4);
+    assert_eq!(super::decode_budget::held(), 4 * 64 * 48 * 4);
+}
+
+#[test]
 fn a_within_budget_animated_webp_still_decodes_to_its_frames() {
     // The charge does not refuse an animation inside the budget:
     // the fixture (three 40x20 frames) decodes unchanged, and so

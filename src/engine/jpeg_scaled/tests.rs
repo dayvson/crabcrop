@@ -175,7 +175,9 @@ fn with_big_endian_orientation(bytes: &[u8], orientation: u16) -> Vec<u8> {
 /// The declared size of `bytes` where the first look and
 /// both decoders take the file, as [`plan`] asks.
 fn eligible(bytes: &[u8]) -> Option<(u32, u32)> {
-    glance(bytes).and_then(|glance| eligible_size(bytes, &glance))
+    glance(bytes)
+        .and_then(|glance| eligible_size(bytes, &glance))
+        .map(|(size, _)| size)
 }
 
 /// `bytes` with the Display P3 profile embedded.
@@ -942,6 +944,7 @@ fn the_image_fills_a_frame_short_of_its_last_column_and_row() {
         denominator: 4,
         stored: (245, 165),
         orientation,
+        coefficients: 0,
     };
     assert_eq!(scaled(None).frame(), (62, 42));
     for (orientation, full, window) in [
@@ -1657,6 +1660,63 @@ fn a_progressive_jpeg_is_charged_its_coefficients_before_any_decode() {
     );
 }
 
+#[test]
+fn under_a_decode_buffer_account_a_progressive_jpeg_past_256_mib_waits_for_room() {
+    use crate::engine::DecodeBudget;
+    use std::time::{Duration, Instant};
+    // Issue #833. The 6200x6200 file the test above refuses holds
+    // 270 MB with its coefficients, past 256 MiB. Under an account
+    // on a budget that can hold it, it is held to the budget
+    // instead: not refused, it waits for room before either
+    // decoder opens the file. Here another decode holds 200 MB of
+    // the budget, so it waits, its short wait runs out, and it
+    // sheds: at full size, and on the way to a scaled decode,
+    // which holds the same coefficients.
+    let declared = declaring(&progressive_jpeg(&picture(64, 48)), 6200, 6200);
+    let need = 6200 * 6200 * 4 + coefficients(&declared);
+    assert!(need > crate::engine::MAX_DECODE_ALLOC);
+    let budget = DecodeBudget::new(need + (1 << 20));
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let (held, holding) = std::sync::mpsc::channel::<()>();
+    let elsewhere = {
+        let budget = budget.clone();
+        std::thread::spawn(move || {
+            let _account = budget.open(None);
+            crate::engine::hold_decode(200_000_000).unwrap();
+            held.send(()).unwrap();
+            let _ = wait.recv();
+        })
+    };
+    holding.recv().unwrap();
+    for remainder in [None, Some("100x0")] {
+        let _account = budget.open_waiting(None, Duration::from_millis(100));
+        let started = Instant::now();
+        let answered = match remainder {
+            None => decode_image(&declared).map(|_| ()),
+            Some(remainder) => render(&declared, remainder).map(|_| ()),
+        };
+        assert!(
+            matches!(answered, Err(EngineError::Busy)),
+            "{remainder:?}: {answered:?}"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(100));
+    }
+    release.send(()).unwrap();
+    elsewhere.join().unwrap();
+    assert_eq!(budget.in_use(), 0);
+    // A budget past 256 MiB that cannot hold the file refuses it
+    // from its headers, at the budget's own capacity.
+    let short = DecodeBudget::new(need - 1);
+    let _account = short.open(None);
+    let refused = decode_image(&declared);
+    let past = format!("past the {} byte decode allocation limit", need - 1);
+    assert!(
+        matches!(&refused, Err(EngineError::Decode(why)) if why.contains("coefficients") && why.contains(&past)),
+        "{:?}",
+        refused.map(|img| (img.width(), img.height()))
+    );
+}
+
 /// The coefficients [`jpeg_coefficient_bytes`] charges
 /// `bytes`, from zune-jpeg's reading of its header.
 fn coefficients(bytes: &[u8]) -> u64 {
@@ -1712,7 +1772,11 @@ fn the_coefficients_charged_are_the_blocks_the_decoders_keep() {
     for (side, fits) in [(6100, true), (6200, false)] {
         let declared = declaring(&small, side, side);
         let held = u64::from(side) * u64::from(side) * 4 + coefficients(&declared);
-        assert_eq!(held <= MAX_DECODE_ALLOC, fits, "{side}: {held}");
+        assert_eq!(
+            held <= crate::engine::MAX_DECODE_ALLOC,
+            fits,
+            "{side}: {held}"
+        );
     }
 }
 
@@ -2002,6 +2066,7 @@ fn a_damaged_progressive_file_gets_one_answer_at_every_size() {
             denominator,
             stored: look.size,
             orientation: None,
+            coefficients: 0,
         };
         assert!(decode(&bytes, &scaled).is_some(), "1/{denominator}");
     }

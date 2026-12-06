@@ -1402,6 +1402,36 @@ fn the_source_buffer_budget_scales_with_the_lanes_and_checks_its_bounds() {
 }
 
 #[test]
+fn the_decode_buffer_budget_scales_with_the_lanes_and_checks_its_bounds() {
+    const MB: u64 = 1024 * 1024;
+    // Unset: 512 MB per lane permit, so a one-core host with
+    // the default slow lane (two permits) gets 1024 MB and a
+    // four-core one 2560 MB.
+    assert_eq!(decode_buffer_budget(env_of(&[]), 2).unwrap(), 1024 * MB);
+    assert_eq!(decode_buffer_budget(env_of(&[]), 5).unwrap(), 2560 * MB);
+    // The default never leaves the accepted range.
+    assert_eq!(decode_buffer_budget(env_of(&[]), 0).unwrap(), 512 * MB);
+    assert_eq!(
+        decode_buffer_budget(env_of(&[]), usize::MAX).unwrap(),
+        MAX_DECODE_BUFFER_MB * MB
+    );
+    // Set: megabytes, with one permit's share as the floor: the
+    // largest still the decode limits admit (256 MiB) and a
+    // frame-sized buffer beside it.
+    assert_eq!(DECODE_BUFFER_MB_PER_PERMIT, 512);
+    let set = |v: &str| decode_buffer_budget(env_of(&[("CRABCROP_DECODE_BUFFER_MAX_MB", v)]), 2);
+    assert_eq!(set("512").unwrap(), 512 * MB);
+    assert_eq!(set("65536").unwrap(), 65_536 * MB);
+    for bad in ["0", "511", "65537", "lots", "-1", ""] {
+        let err = expect_err(set(bad));
+        assert!(
+            err.contains("CRABCROP_DECODE_BUFFER_MAX_MB"),
+            "{bad}: {err}"
+        );
+    }
+}
+
+#[test]
 fn source_fetch_bounds_default_to_the_loader_and_check_their_ranges() {
     // Unset: the loader's own defaults, 10 MiB and 10 s.
     assert_eq!(source_max_mb(&env_of(&[])).unwrap(), 10);
