@@ -251,6 +251,7 @@ fn test_state() -> AppState {
         slow_gate: Arc::new(Gate::new(2)),
         // The default for the six lane permits above.
         decode_budget: crate::engine::DecodeBudget::new(6 * 2 * crate::engine::MAX_DECODE_ALLOC),
+        render_pool: RenderPool::shared(),
         inflight: Arc::new(Inflight::default()),
         purge_guard: Arc::new(crate::cache::PurgeGuard::new()),
         background: Default::default(),

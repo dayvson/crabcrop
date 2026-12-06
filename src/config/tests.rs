@@ -1402,6 +1402,24 @@ fn the_source_buffer_budget_scales_with_the_lanes_and_checks_its_bounds() {
 }
 
 #[test]
+fn renders_run_ten_steps_nicer_unless_set_and_the_setting_checks_its_bounds() {
+    // Unset: the value issue #802 measured.
+    assert_eq!(render_nice(env_of(&[])).unwrap(), 10);
+    let set = |v: &str| render_nice(env_of(&[("CRABCROP_RENDER_NICE", v)]));
+    // The range edges are accepted: 0 runs renders at the
+    // server's own priority, 19 at the lowest there is.
+    assert_eq!(set("0").unwrap(), 0);
+    assert_eq!(set("19").unwrap(), 19);
+    assert_eq!(set("5").unwrap(), 5);
+    // A step past either edge, or no number, is a boot error
+    // naming the variable, never a silent default.
+    for bad in ["-1", "20", "-20", "ten", "1.5", " 5", ""] {
+        let err = expect_err(set(bad));
+        assert!(err.contains("CRABCROP_RENDER_NICE"), "{bad}: {err}");
+    }
+}
+
+#[test]
 fn the_decode_buffer_budget_scales_with_the_lanes_and_checks_its_bounds() {
     const MB: u64 = 1024 * 1024;
     // Unset: 512 MB per lane permit, so a one-core host with

@@ -332,6 +332,7 @@ async fn run(
         "decode buffer budget: {} MB",
         config.decode_buffer_bytes / (1024 * 1024)
     );
+    boot_line!("{}", state.render_pool.describe());
     boot_line!("{}", config.connections_line());
     boot_line!("configuration fingerprint: {}", state.config_fingerprint);
     // Credentials from the container endpoint (issue #709) are
@@ -883,6 +884,12 @@ fn build_state(config: &Config, stores: Stores) -> Result<AppState, ConfigError>
         process_gate: Arc::new(crate::server::Gate::new(config.process_permits)),
         slow_gate: Arc::new(crate::server::Gate::new(config.slow_lane_permits)),
         decode_budget: crate::engine::DecodeBudget::new(config.decode_buffer_bytes),
+        render_pool: crate::server::RenderPool::new(config.render_nice).unwrap_or_else(|e| {
+            stderr_line!(
+                "warning: cannot start the render threads ({e}); renders run at the server's own priority"
+            );
+            crate::server::RenderPool::shared()
+        }),
         ssim_target: config.ssim_target,
         avif_speed: config.avif_speed,
         avif_tiles: config.avif_tiles,

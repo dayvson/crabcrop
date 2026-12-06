@@ -267,6 +267,9 @@ pub struct Config {
     pub source_buffer_bytes: u64,
     /// The decode buffer budget, in bytes (issue #833).
     pub decode_buffer_bytes: u64,
+    /// How many steps nicer than the server renders run
+    /// (issue #802).
+    pub render_nice: i32,
     pub avif_speed: u8,
     /// How many tiles an AVIF is written in (issue #688).
     pub avif_tiles: crate::engine::AvifTiles,
@@ -430,6 +433,7 @@ impl Config {
         let connections = connection_limits(&get)?;
         let source_buffer_bytes = source_buffer_budget(&get, process_permits + slow_lane_permits)?;
         let decode_buffer_bytes = decode_buffer_budget(&get, process_permits + slow_lane_permits)?;
+        let render_nice = render_nice(&get)?;
         let avif_speed: u8 = parse_env_value(
             "CRABCROP_AVIF_SPEED",
             get("CRABCROP_AVIF_SPEED"),
@@ -624,6 +628,7 @@ impl Config {
             connections,
             source_buffer_bytes,
             decode_buffer_bytes,
+            render_nice,
             avif_speed,
             avif_tiles,
             jxl_speed,
@@ -1779,6 +1784,28 @@ pub fn decode_buffer_budget(
         ));
     }
     Ok(mb * MB)
+}
+
+/// How many steps nicer than the server renders run (issue
+/// #802), from `CRABCROP_RENDER_NICE`, read through `get` so
+/// tests can drive it: 0 to 19, 10 unless set. 0 runs renders
+/// at the server's own priority, on the blocking threads the
+/// rest of its blocking work shares.
+pub fn render_nice(get: impl Fn(&str) -> Option<String>) -> Result<i32, ConfigError> {
+    use crate::server::{DEFAULT_RENDER_NICE, MAX_RENDER_NICE};
+    let nice: i32 = parse_env_value(
+        "CRABCROP_RENDER_NICE",
+        get("CRABCROP_RENDER_NICE"),
+        DEFAULT_RENDER_NICE,
+    )?;
+    if !(0..=MAX_RENDER_NICE).contains(&nice) {
+        return Err(ConfigError::invalid(
+            "CRABCROP_RENDER_NICE",
+            &get("CRABCROP_RENDER_NICE").unwrap_or_default(),
+            format!("CRABCROP_RENDER_NICE must be between 0 and {MAX_RENDER_NICE}, got {nice}"),
+        ));
+    }
+    Ok(nice)
 }
 
 /// Build the upload destination (issue #168) from the

@@ -707,7 +707,9 @@ pub(in crate::server) async fn run_process(
     // work promptly. The runner's own wait is bounded by
     // the deadline plus the grace bound (issue #322).
     let decode_budget = state.decode_budget.clone();
-    let handle = tokio::task::spawn_blocking(move || {
+    // On the render pool's threads (issue #802), below the
+    // priority of the runtime workers that answer cache hits.
+    let handle = state.render_pool.spawn(move || {
         // Every permit the run holds is accounted the
         // same way (issue #357): the lane permit and the
         // AI, video, and animation permits all live here,
