@@ -86,8 +86,10 @@ pub(in crate::server) use process::{
     wants_animation_gate, wants_slow_lane,
 };
 pub use process::{DEFAULT_SLOW_LANE_PERMITS, Gate, Inflight};
+mod render_pool;
 #[cfg(test)]
 pub(in crate::server) use process::{SLOW_LANE_WAIT, apply_provenance, jxl_threads_for};
+pub use render_pool::{DEFAULT_RENDER_NICE, MAX_RENDER_NICE, RenderPool};
 
 mod response;
 #[cfg(test)]
@@ -255,6 +257,11 @@ pub struct AppState {
     /// opens an account against it on its blocking thread (see
     /// [`crate::engine::DecodeBudget::open`]).
     pub decode_budget: crate::engine::DecodeBudget,
+    /// Where renders and upload validations run (issue #802):
+    /// blocking threads of their own, `CRABCROP_RENDER_NICE`
+    /// steps nicer than the server, so cache hits are answered
+    /// first while renders run.
+    pub render_pool: RenderPool,
     /// SSIMULACRA2 target for verified `quality(auto)` encodes,
     /// from `CRABCROP_SSIM_TARGET`.
     pub ssim_target: f64,
@@ -561,6 +568,7 @@ impl std::fmt::Debug for AppState {
             process_gate,
             slow_gate,
             decode_budget,
+            render_pool,
             ssim_target,
             avif_speed,
             avif_tiles,

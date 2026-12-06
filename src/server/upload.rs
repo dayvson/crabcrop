@@ -180,15 +180,18 @@ async fn run_upload_validation(state: &AppState, bytes: Vec<u8>) -> UploadValida
         _ => return UploadValidation::Busy,
     };
     let decode_budget = state.decode_budget.clone();
-    match tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        // The decode holds its working set in the decode buffer
-        // budget, as a render's does (issue #833), with no
-        // processing deadline: an upload has none.
-        let _account = decode_budget.open(None);
-        crate::engine::prepare_upload(&bytes)
-    })
-    .await
+    // On the render pool's threads, as a render (issue #802).
+    match state
+        .render_pool
+        .spawn(move || {
+            let _permit = permit;
+            // The decode holds its working set in the decode buffer
+            // budget, as a render's does (issue #833), with no
+            // processing deadline: an upload has none.
+            let _account = decode_budget.open(None);
+            crate::engine::prepare_upload(&bytes)
+        })
+        .await
     {
         Ok(Ok(prepared)) => UploadValidation::Valid(prepared),
         Ok(Err(e)) => UploadValidation::Invalid(e),
