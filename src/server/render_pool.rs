@@ -8,11 +8,14 @@
 //! hits behind them in the scheduler. Renders run instead on
 //! threads `CRABCROP_RENDER_NICE` steps nicer than the server's
 //! own (10 by default), so the scheduler hands a hit's worker the
-//! core first and the renders take the rest: under a render load
-//! measured in the issue, hit p99 fell from 3.3 ms to 1.0 ms. A
-//! host with no hits to answer gives the renders every core, as
-//! before, since a nice value only weighs threads that want the
-//! same core.
+//! core first and the renders take the rest. On 4 cores, with 8
+//! connections of hits beside 6 of renders, hit p99 fell from
+//! 4.2 ms to 1.6 ms, and the renders, yielding the cores the hits
+//! wanted, completed 24 a second instead of 41. A host with no
+//! hits to answer gives the renders every core, as before (70
+//! renders a second against 72, within the run-to-run spread),
+//! since a nice value only weighs threads that want the same
+//! core.
 //!
 //! The threads are a pool of their own because an unprivileged
 //! thread cannot raise its priority back: a render on one of the
