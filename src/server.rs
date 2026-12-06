@@ -87,9 +87,9 @@ pub(in crate::server) use process::{
 };
 pub use process::{DEFAULT_SLOW_LANE_PERMITS, Gate, Inflight};
 mod render_pool;
-pub use render_pool::{DEFAULT_RENDER_NICE, MAX_RENDER_NICE, RenderPool};
 #[cfg(test)]
 pub(in crate::server) use process::{SLOW_LANE_WAIT, apply_provenance, jxl_threads_for};
+pub use render_pool::{DEFAULT_RENDER_NICE, MAX_RENDER_NICE, RenderPool};
 
 mod response;
 #[cfg(test)]

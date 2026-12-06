@@ -9,7 +9,10 @@ async fn nice_zero_runs_renders_on_the_shared_blocking_threads() {
     assert_eq!(pool.nice(), 0);
     assert!(pool.runtime.is_none());
     assert_eq!(pool.spawn(|| 2 + 2).await.unwrap(), 4);
-    assert!(pool.describe().starts_with("render priority: the server's own"));
+    assert!(
+        pool.describe()
+            .starts_with("render priority: the server's own")
+    );
 }
 
 #[cfg(target_os = "linux")]
