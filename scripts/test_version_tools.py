@@ -41,6 +41,7 @@ EXAMPLES = {
     ".github/workflows/release.yml": "cargo-dist's comment on tag formats",
     "docs/release-workflow.yml": "the mirror of release.yml",
     "scripts/test_check_locks.py": "made-up lockfile entries, third-party crates included",
+    "scripts/test_check_notices.py": "made-up third-party crates cargo-about lists",
     "scripts/test_publish_crates.py": "made-up crates.io index entries",
     "scripts/test_publish_mcp_registry.py": "made-up MCP registry listings",
     # Generated from Cargo.lock, the workspace's own crates left out, so
