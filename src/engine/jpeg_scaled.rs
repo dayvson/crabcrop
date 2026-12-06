@@ -79,7 +79,7 @@
 use image::DynamicImage;
 
 use super::{
-    EngineError, ImageSize, MAX_DECODE_ALLOC, Operation, ProcessContext, SizeCap, cap_dimensions,
+    EngineError, ImageSize, Operation, ProcessContext, SizeCap, cap_dimensions,
     check_decoded_dimensions, exif_orientation, has_zero_side, jpeg_coefficient_bytes,
     resize_target, scale_px, zune_jpeg_options,
 };
@@ -113,6 +113,12 @@ pub(super) struct ScaledDecode {
     /// axis a target's width falls on. The decode stage
     /// applies it to the frame afterwards.
     pub(super) orientation: Option<u32>,
+    /// The bytes of coefficients the decode keeps beside the
+    /// frame, for the file at its stored size
+    /// ([`jpeg_coefficient_bytes`]): what a progressive file
+    /// holds until its last scan, and 0 for most sequential
+    /// files.
+    pub(super) coefficients: u64,
 }
 
 impl ScaledDecode {
@@ -251,7 +257,7 @@ pub(super) fn plan(
         dpr,
         directives.no_upscale,
     )?;
-    let stored = eligible_size(bytes, &glance)?;
+    let (stored, coefficients) = eligible_size(bytes, &glance)?;
     let orientation = exif_orientation(bytes);
     let denominator =
         denominator_for_request(stored, orientation, &request, dpr, directives.no_upscale)?;
@@ -259,6 +265,7 @@ pub(super) fn plan(
         denominator,
         stored,
         orientation,
+        coefficients,
     })
 }
 
@@ -566,16 +573,16 @@ fn glance(bytes: &[u8]) -> Option<Glance> {
 /// The declared size is held to the decode limits here, ahead
 /// of any decode, and so is a progressive file's frame with the
 /// coefficients both decoders keep beside it
-/// ([`jpeg_coefficient_bytes`]): a file past them is not
-/// eligible, and the full-size path refuses it by the same
-/// checks before it decodes anything.
+/// ([`jpeg_coefficient_bytes`]), which come back with the size:
+/// a file past them is not eligible, and the full-size path
+/// refuses it by the same checks before it decodes anything.
 ///
 /// Last, a progressive file's first scan must be one
 /// zune-jpeg reads to the marker that ends it
 /// ([`first_scan::reaches_its_marker`]), or zune-jpeg refuses
 /// the file at every size. That reading walks the scan's
 /// data, so it comes after every check of the header.
-fn eligible_size(bytes: &[u8], glance: &Glance) -> Option<(u32, u32)> {
+fn eligible_size(bytes: &[u8], glance: &Glance) -> Option<((u32, u32), u64)> {
     use zune_core::colorspace::ColorSpace;
     #[cfg(test)]
     HEADER_READS.set(HEADER_READS.get() + 1);
@@ -591,11 +598,11 @@ fn eligible_size(bytes: &[u8], glance: &Glance) -> Option<(u32, u32)> {
     }
     let (width, height) = zune.dimensions()?;
     let (width, height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
+    let coefficients = jpeg_coefficient_bytes(bytes, &zune);
     if (width, height) != glance.size
         || check_decoded_dimensions(width.into(), height.into()).is_err()
-        || (u64::from(width) * u64::from(height) * 4)
-            .saturating_add(jpeg_coefficient_bytes(bytes, &zune))
-            > MAX_DECODE_ALLOC
+        || (u64::from(width) * u64::from(height) * 4).saturating_add(coefficients)
+            > super::decode_ceiling()
     {
         return None;
     }
@@ -608,7 +615,7 @@ fn eligible_size(bytes: &[u8], glance: &Glance) -> Option<(u32, u32)> {
         && header.is_progressive == glance.progressive
         && (glance.progressive || glance.names_its_tables)
         && (!glance.progressive || first_scan::reaches_its_marker(bytes));
-    agrees.then_some((width, height))
+    agrees.then_some(((width, height), coefficients))
 }
 
 /// The decode stage's way in: the reduced frame of `bytes`
@@ -619,6 +626,11 @@ fn eligible_size(bytes: &[u8], glance: &Glance) -> Option<(u32, u32)> {
 /// time, so the full-size decode after it may start only
 /// before the deadline: past it, this is the deadline's
 /// error.
+///
+/// Under an open decode buffer account (issue #833), the
+/// decode holds its coefficients, its frame and one
+/// frame-sized buffer beside it before libjpeg-turbo opens
+/// the file.
 pub(super) fn decode_planned(
     bytes: &[u8],
     ops: &[Operation],
@@ -629,6 +641,9 @@ pub(super) fn decode_planned(
     let Some(scaled) = plan(bytes, ops, directives, dpr) else {
         return Ok(None);
     };
+    let (width, height) = scaled.frame();
+    let frame = u64::from(width) * u64::from(height) * 3;
+    super::hold_decode(scaled.coefficients.saturating_add(frame.saturating_mul(2)))?;
     match decode(bytes, &scaled) {
         Some(frame) => Ok(Some((frame, scaled))),
         None => {
@@ -681,10 +696,12 @@ pub(super) fn decode_at(bytes: &[u8], denominator: u32) -> Option<DynamicImage> 
         return None;
     }
     let glance = glance(bytes)?;
+    let (stored, coefficients) = eligible_size(bytes, &glance)?;
     let scaled = ScaledDecode {
         denominator,
-        stored: eligible_size(bytes, &glance)?,
+        stored,
         orientation: None,
+        coefficients,
     };
     decode(bytes, &scaled)
 }

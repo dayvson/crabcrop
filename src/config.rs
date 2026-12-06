@@ -265,6 +265,8 @@ pub struct Config {
     pub connections: crate::server::ConnectionLimits,
     /// The source buffer budget, in bytes (issue #403).
     pub source_buffer_bytes: u64,
+    /// The decode buffer budget, in bytes (issue #833).
+    pub decode_buffer_bytes: u64,
     pub avif_speed: u8,
     /// How many tiles an AVIF is written in (issue #688).
     pub avif_tiles: crate::engine::AvifTiles,
@@ -427,6 +429,7 @@ impl Config {
         let shutdown_grace_secs = shutdown_grace_secs(&get)?;
         let connections = connection_limits(&get)?;
         let source_buffer_bytes = source_buffer_budget(&get, process_permits + slow_lane_permits)?;
+        let decode_buffer_bytes = decode_buffer_budget(&get, process_permits + slow_lane_permits)?;
         let avif_speed: u8 = parse_env_value(
             "CRABCROP_AVIF_SPEED",
             get("CRABCROP_AVIF_SPEED"),
@@ -620,6 +623,7 @@ impl Config {
             shutdown_grace_secs,
             connections,
             source_buffer_bytes,
+            decode_buffer_bytes,
             avif_speed,
             avif_tiles,
             jxl_speed,
@@ -1727,6 +1731,50 @@ pub fn source_buffer_budget(
             format!(
                 "CRABCROP_SOURCE_BUFFER_MAX_MB must be between {cap_mb} (the source fetch cap) \
                  and {MAX_SOURCE_BUFFER_MB}, got {mb}"
+            ),
+        ));
+    }
+    Ok(mb * MB)
+}
+
+/// The decode buffer budget per processing lane permit, in
+/// megabytes (issue #833): what one render may hold of a still
+/// at the largest frame the decode limits admit, the frame and
+/// one frame-sized buffer beside it, so the default lets every
+/// permit run such a render at once, as before the budget.
+const DECODE_BUFFER_MB_PER_PERMIT: u64 = crate::engine::DECODE_BUDGET_PER_PERMIT / (1024 * 1024);
+
+/// The upper bound on `CRABCROP_DECODE_BUFFER_MAX_MB`, 64 GiB;
+/// the computed default is clamped to it too.
+const MAX_DECODE_BUFFER_MB: u64 = 65_536;
+
+/// The decode buffer budget in bytes (issue #833), from
+/// `CRABCROP_DECODE_BUFFER_MAX_MB`, read through `get` so
+/// tests can drive it. The default scales with the processing
+/// lanes (`lane_permits`, the stills lane plus the slow lane):
+/// [`DECODE_BUFFER_MB_PER_PERMIT`] each. The floor is one
+/// permit's share, below which the largest still the decode
+/// limits admit could never be held with a buffer beside it.
+pub fn decode_buffer_budget(
+    get: impl Fn(&str) -> Option<String>,
+    lane_permits: usize,
+) -> Result<u64, ConfigError> {
+    const MB: u64 = 1024 * 1024;
+    let default_mb = DECODE_BUFFER_MB_PER_PERMIT
+        .saturating_mul(lane_permits as u64)
+        .clamp(DECODE_BUFFER_MB_PER_PERMIT, MAX_DECODE_BUFFER_MB);
+    let mb: u64 = parse_env_value(
+        "CRABCROP_DECODE_BUFFER_MAX_MB",
+        get("CRABCROP_DECODE_BUFFER_MAX_MB"),
+        default_mb,
+    )?;
+    if !(DECODE_BUFFER_MB_PER_PERMIT..=MAX_DECODE_BUFFER_MB).contains(&mb) {
+        return Err(ConfigError::invalid(
+            "CRABCROP_DECODE_BUFFER_MAX_MB",
+            &get("CRABCROP_DECODE_BUFFER_MAX_MB").unwrap_or_default(),
+            format!(
+                "CRABCROP_DECODE_BUFFER_MAX_MB must be between {DECODE_BUFFER_MB_PER_PERMIT} \
+                 and {MAX_DECODE_BUFFER_MB}, got {mb}"
             ),
         ));
     }

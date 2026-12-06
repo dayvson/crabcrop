@@ -522,8 +522,27 @@ fn engine_error_parts(e: EngineError) -> (StatusCode, &'static str, String) {
             "provenance_unavailable",
             "provenance signing is unavailable".to_string(),
         ),
+        // Overload, as a full gate is (issue #833): the decode
+        // buffer budget stayed too full for the decode's working
+        // set for the whole wait.
+        EngineError::Busy => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_busy",
+            DECODE_BUDGET_BUSY.to_string(),
+        ),
     }
 }
+
+/// The message of a render or an upload shed because the
+/// decode buffer budget (`CRABCROP_DECODE_BUFFER_MAX_MB`,
+/// issue #833) stayed full past its wait.
+pub(in crate::server) const DECODE_BUDGET_BUSY: &str =
+    "server busy: too many decoded images held in memory";
+
+/// `Retry-After` on a render or an upload shed for decode
+/// buffer budget, in seconds: the stills gate's, since a
+/// budget share frees as soon as a render ends.
+pub(in crate::server) const DECODE_BUDGET_RETRY_AFTER_SECS: u64 = 1;
 
 /// `Retry-After` on a `provenance_unavailable` answer, in
 /// seconds. Longer than a gate's: an authority outage
@@ -534,14 +553,17 @@ const PROVENANCE_RETRY_AFTER_SECS: u64 = 30;
 
 pub(in crate::server) fn engine_error_response(e: EngineError, accept: Option<&str>) -> Response {
     stderr_line!("engine error: {e}");
-    let retry_after = matches!(e, EngineError::ProvenanceUnavailable(_));
+    let retry_after = match e {
+        EngineError::ProvenanceUnavailable(_) => Some(PROVENANCE_RETRY_AFTER_SECS),
+        EngineError::Busy => Some(DECODE_BUDGET_RETRY_AFTER_SECS),
+        _ => None,
+    };
     let (status, code, message) = engine_error_parts(e);
     let mut response = error_response(status, code, message, accept);
-    if retry_after {
-        response.headers_mut().insert(
-            header::RETRY_AFTER,
-            PROVENANCE_RETRY_AFTER_SECS.to_string().parse().unwrap(),
-        );
+    if let Some(secs) = retry_after {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, secs.to_string().parse().unwrap());
     }
     response
 }

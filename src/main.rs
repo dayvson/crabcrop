@@ -328,6 +328,10 @@ async fn run(
         config.fetch_timeout_secs,
         config.source_buffer_bytes / (1024 * 1024)
     );
+    boot_line!(
+        "decode buffer budget: {} MB",
+        config.decode_buffer_bytes / (1024 * 1024)
+    );
     boot_line!("{}", config.connections_line());
     boot_line!("configuration fingerprint: {}", state.config_fingerprint);
     // Credentials from the container endpoint (issue #709) are
@@ -878,6 +882,7 @@ fn build_state(config: &Config, stores: Stores) -> Result<AppState, ConfigError>
         ai_gate: Arc::new(crate::server::Gate::new(AI_GATE_PERMITS)),
         process_gate: Arc::new(crate::server::Gate::new(config.process_permits)),
         slow_gate: Arc::new(crate::server::Gate::new(config.slow_lane_permits)),
+        decode_budget: crate::engine::DecodeBudget::new(config.decode_buffer_bytes),
         ssim_target: config.ssim_target,
         avif_speed: config.avif_speed,
         avif_tiles: config.avif_tiles,

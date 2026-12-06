@@ -30,6 +30,7 @@ pub(crate) use limits::{
 };
 pub(in crate::engine) use limits::{check_operation_count, dpr_factor, step_down_hint};
 mod decode;
+mod decode_budget;
 #[cfg(test)]
 pub(in crate::engine) use decode::{
     MAX_WATERMARK_BYTES, decode_jxl, decode_limits, decode_watermarks_within, decode_webp_direct,
@@ -47,6 +48,8 @@ pub(in crate::engine) use decode::{
     check_jxl_dimensions, decode_source_image, detect_format, ensure_jxl_decoder, is_heic, is_jxl,
     is_rgb_jpeg, jpeg_coefficient_bytes, zune_jpeg_options,
 };
+pub use decode_budget::{AccountScope, DECODE_BUDGET_PER_PERMIT, DECODE_BUDGET_WAIT, DecodeBudget};
+pub(crate) use decode_budget::{ceiling as decode_ceiling, hold_decode, hold_watermarks};
 mod resize;
 #[cfg(test)]
 pub(in crate::engine) use resize::{
@@ -158,6 +161,12 @@ pub enum EngineError {
     /// dependency outage a retry may clear, so the server
     /// maps it to 503 with `Retry-After`. Carries the cause.
     ProvenanceUnavailable(String),
+    /// The decode buffer budget (issue #833) stayed too full for
+    /// a decode's working set for the whole wait a render or an
+    /// upload has for it. Overload a retry may clear, so the
+    /// server maps it to 503 with `Retry-After`, as it does a
+    /// full gate.
+    Busy,
 }
 
 impl std::fmt::Display for EngineError {
@@ -195,6 +204,9 @@ impl std::fmt::Display for EngineError {
             }
             EngineError::ProvenanceUnavailable(cause) => {
                 write!(f, "C2PA timestamp authority failed: {cause}")
+            }
+            EngineError::Busy => {
+                write!(f, "the decode buffer budget stayed full")
             }
         }
     }
@@ -983,6 +995,13 @@ impl Engine {
                         EngineError::Timeout
                     }
                     e => EngineError::Decode(e.to_string()),
+                })
+                // The worker rasterizes in a process of its own; the
+                // raster it hands back is held here with one buffer
+                // beside it, as a decoded still is (issue #833).
+                .and_then(|raster| {
+                    hold_decode((raster.as_bytes().len() as u64).saturating_mul(2))?;
+                    Ok(raster)
                 })?
         } else if source.heic {
             // HEIC/HEIF: the oxideav decode applies the EXIF

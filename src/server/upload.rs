@@ -179,8 +179,13 @@ async fn run_upload_validation(state: &AppState, bytes: Vec<u8>) -> UploadValida
         Ok(Ok(permit)) => permit,
         _ => return UploadValidation::Busy,
     };
+    let decode_budget = state.decode_budget.clone();
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        // The decode holds its working set in the decode buffer
+        // budget, as a render's does (issue #833), with no
+        // processing deadline: an upload has none.
+        let _account = decode_budget.open(None);
         crate::engine::prepare_upload(&bytes)
     })
     .await
@@ -613,6 +618,13 @@ async fn validate_upload(
     // copied for it, so the charge covers what is held.
     let prepared = match run_upload_validation(state, bytes).await {
         UploadValidation::Valid(prepared) => prepared,
+        // Overload, not a body that is no image (issue #833).
+        UploadValidation::Invalid(crate::engine::EngineError::Busy) => {
+            return Err(UploadOutcome::Busy {
+                target: name.to_string(),
+                message: super::response::DECODE_BUDGET_BUSY,
+            });
+        }
         UploadValidation::Invalid(e) => {
             stderr_line!("upload rejected: {e}");
             return Err(UploadOutcome::rejected(

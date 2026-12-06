@@ -188,6 +188,7 @@ fn state(dir: &std::path::Path) -> AppState {
         anim_gate: Arc::new(Gate::new(1)),
         probe_gate: Arc::new(Gate::new(2)),
         slow_gate: Arc::new(Gate::new(1)),
+        decode_budget: crabcrop::engine::DecodeBudget::new(1 << 30),
         inflight: Arc::new(Inflight::default()),
         purge_guard: Arc::new(PurgeGuard::new()),
         background: Default::default(),
