@@ -38,7 +38,7 @@ bytes = "1"
 # only the SDK's async calls, and it compiled a second
 # reqwest, 0.12, beside the tree's 0.13 (issue #742). All
 # c2pa contact lives in src/provenance.rs.
-c2pa = { version = "=0.92.4", default-features = false, features = ["rust_native_crypto", "http_ureq"] }
+c2pa = { version = "=0.92.5", default-features = false, features = ["rust_native_crypto", "http_ureq"] }
 # The CRC-32 of the PNG chunks crabcrop writes itself, the
 # interlaced file and the metadata it injects (issue #737),
 # which two hand-written table loops computed before. Already
@@ -263,7 +263,7 @@ tikv-jemallocator = { version = "0.7", optional = true }
 # which build compressed manifests. A test-only dependency on
 # the version c2pa already builds: it adds no crate and never
 # enters a normal build.
-brotli = "7.0.0"
+brotli = "9.1.5"
 # Property tests (issue #478): tests/proptest_url.rs and
 # tests/proptest_crop.rs. Default features off: `fork` and
 # `timeout` pull in rusty-fork and tempfile, which the suites

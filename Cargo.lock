@@ -126,12 +126,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc7bb162ec39d46ab1ca8c77bf72e890535becd1751bb45f64c597edb4c8c6b3"
 
 [[package]]
+name = "alloc-no-stdlib"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a"
+
+[[package]]
 name = "alloc-stdlib"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
 dependencies = [
- "alloc-no-stdlib",
+ "alloc-no-stdlib 2.0.4",
+]
+
+[[package]]
+name = "alloc-stdlib"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1"
+dependencies = [
+ "alloc-no-stdlib 3.0.0",
 ]
 
 [[package]]
@@ -526,9 +541,20 @@ version = "7.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc97b8f16f944bba54f0433f07e30be199b6dc2bd25937444bbad560bcea29bd"
 dependencies = [
- "alloc-no-stdlib",
- "alloc-stdlib",
- "brotli-decompressor",
+ "alloc-no-stdlib 2.0.4",
+ "alloc-stdlib 0.2.4",
+ "brotli-decompressor 4.0.3",
+]
+
+[[package]]
+name = "brotli"
+version = "9.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8aa80dae1bf2461007e6b64308edc7c59b1aca84e5b0fc59dc0a22606d897a86"
+dependencies = [
+ "alloc-no-stdlib 3.0.0",
+ "alloc-stdlib 0.3.0",
+ "brotli-decompressor 6.4.2",
 ]
 
 [[package]]
@@ -537,8 +563,18 @@ version = "4.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a334ef7c9e23abf0ce748e8cd309037da93e606ad52eb372e4ce327a0dcfbdfd"
 dependencies = [
- "alloc-no-stdlib",
- "alloc-stdlib",
+ "alloc-no-stdlib 2.0.4",
+ "alloc-stdlib 0.2.4",
+]
+
+[[package]]
+name = "brotli-decompressor"
+version = "6.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "968e28b51837a735d00f25c8d10cca6ab376cec4813a65bb8eab1bbce97502c2"
+dependencies = [
+ "alloc-no-stdlib 3.0.0",
+ "alloc-stdlib 0.3.0",
 ]
 
 [[package]]
@@ -641,9 +677,9 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "c2pa"
-version = "0.92.4"
+version = "0.92.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08567814f25d53f99d59e6676ddcf3bf35de614470be5dc967647f3f273ecca6"
+checksum = "f7d56241bde9e0d7594135fb213934643122d05e01ed1e4279902c81df7350e5"
 dependencies = [
  "asn1-rs",
  "async-generic",
@@ -651,7 +687,7 @@ dependencies = [
  "atree",
  "base64",
  "bcder",
- "brotli",
+ "brotli 7.0.0",
  "byteorder",
  "byteordered",
  "bytes",
@@ -1005,7 +1041,7 @@ dependencies = [
  "ab_glyph",
  "axum",
  "base64",
- "brotli",
+ "brotli 9.1.5",
  "bytes",
  "c2pa",
  "crabcrop-url",
@@ -1199,9 +1235,9 @@ dependencies = [
 
 [[package]]
 name = "cvvdp-lite"
-version = "0.1.3"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91491ae7bc56795332ca50af9686d31d8f84389aa315c3daf9985dd1b55a0ab8"
+checksum = "aaeb961ccb8f98e81997f0460b1b00bff87c6a031c37dfd50243b3cb42b53a47"
 
 [[package]]
 name = "darling"
@@ -2441,11 +2477,12 @@ dependencies = [
 
 [[package]]
 name = "jixel"
-version = "0.5.7"
+version = "0.5.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13cd3bce0467732222e6f78045b40e72ead8723d236f8707211c4b2d75d1b403"
+checksum = "8dcaf2d90b348a1c87ec3d50976e1ea9f537fd6e4857c529d744cd39257ccce4"
 dependencies = [
  "cvvdp-lite",
+ "msssim-lite",
  "ssimu2-lite",
 ]
 
@@ -2825,6 +2862,12 @@ dependencies = [
  "num-traits",
  "static_assertions",
 ]
+
+[[package]]
+name = "msssim-lite"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d263eaaf8ffe950431edabf34ca3fdf9739f72c026b7fe5f6fb16ba75329d25"
 
 [[package]]
 name = "mutate_once"
@@ -4661,9 +4704,9 @@ dependencies = [
 
 [[package]]
 name = "ssimu2-lite"
-version = "0.1.3"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63fd96a981ba2ff73c6de84f325e98794495f4aa34dee418aaf186c79c20371d"
+checksum = "7395c9864b69d51d56fb925b15cd20e86b8cf317e361ea9917a1db2cbf8e477c"
 
 [[package]]
 name = "stable_deref_trait"
