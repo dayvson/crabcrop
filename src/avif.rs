@@ -46,6 +46,21 @@
 //!   same limits; this check comes before any decoding. A
 //!   primary item without an `ispe` is left to the decoder, as
 //!   before.
+//! - The AV1 stream of the primary item, and of an alpha item
+//!   (the item an `ipma` entry gives the alpha `auxC` property),
+//!   must hold a complete frame when the item carries an `av1C`
+//!   property and its extents sit in the file: a frame OBU, or
+//!   a frame header OBU a tile group OBU follows. The image
+//!   crate hands the item's bytes to dav1d in one send and then
+//!   waits for a picture in a loop with no bound; a stream with
+//!   no frame is one dav1d consumes (skipping what it cannot
+//!   use) and then waits on forever, so the wait never ends.
+//!   The decode fuzzer's 288-byte input is a valid file whose
+//!   item data gained one byte, turning its first OBU into an
+//!   unknown one that swallows the frame behind it. An item
+//!   the walk cannot resolve in the file (built from other
+//!   items, a table it leaves to the parser), and an item with
+//!   no `av1C` (a grid's payload, say), are left to the decoder.
 //!
 //! Every reservation the parser sizes from a declared box size or
 //! a 32-bit count is then bounded by the size of the file, and
@@ -192,6 +207,9 @@ enum Refusal {
     Amplified { item: u32, needs: u64, holds: u64 },
     /// The primary item declares a size past the decode limits.
     Dimension { width: u32, height: u32 },
+    /// An item's AV1 stream holds no complete frame, so the
+    /// decoder would wait for a picture forever.
+    NoFrame { item: u32 },
 }
 
 impl fmt::Display for Refusal {
@@ -228,6 +246,9 @@ impl fmt::Display for Refusal {
                     f,
                     "the primary item declares {width}x{height}, past the decode limits"
                 )
+            }
+            Refusal::NoFrame { item } => {
+                write!(f, "item {item} holds an AV1 stream with no complete frame")
             }
         }
     }
@@ -529,8 +550,12 @@ fn inspect(bytes: &[u8]) -> Result<Inspect, Refusal> {
     let mut iloc: Option<&[u8]> = None;
     let mut iprp: Option<&[u8]> = None;
     let mut pitm: Option<&[u8]> = None;
+    let mut idat: &[u8] = &[];
     each_box(meta, |kind, body, _| match &kind {
-        b"idat" => data.idat_len = body.len() as u64,
+        b"idat" => {
+            data.idat_len = body.len() as u64;
+            idat = body;
+        }
         b"iloc" => iloc = iloc.or(Some(body)),
         b"iprp" => iprp = iprp.or(Some(body)),
         b"pitm" => pitm = pitm.or(Some(body)),
@@ -539,10 +564,14 @@ fn inspect(bytes: &[u8]) -> Result<Inspect, Refusal> {
     if let Some(iloc) = iloc {
         check_iloc(iloc, &data)?;
     }
-    let primary_size = match (pitm.and_then(primary_item_id), iprp) {
+    let primary = pitm.and_then(primary_item_id);
+    let primary_size = match (primary, iprp) {
         (Some(id), Some(iprp)) => primary_ispe(iprp, id),
         _ => None,
     };
+    if let (Some(iloc), Some(iprp)) = (iloc, iprp) {
+        check_item_frames(bytes, iloc, iprp, primary, &data, idat)?;
+    }
     Ok(Inspect { primary_size })
 }
 
@@ -650,6 +679,329 @@ fn check_iloc(body: &[u8], data: &ItemData) -> Result<(), Refusal> {
         }
     }
     Ok(())
+}
+
+/// Refuse the primary item, or an alpha item, when its AV1
+/// stream holds no complete frame. Only an item with an
+/// `av1C` property is an AV1 stream the decoder hands to
+/// dav1d, and only one whose extents this walk resolves in
+/// the file can be read here; anything else is left to the
+/// decoder, as the rest of the walk leaves what it cannot
+/// read. dav1d consumes a frameless stream and then reports
+/// it needs more data forever, and the image crate's wait
+/// for the first picture has no bound, so the refusal has
+/// to happen here, before either sees the bytes.
+fn check_item_frames(
+    bytes: &[u8],
+    iloc: &[u8],
+    iprp: &[u8],
+    primary: Option<u32>,
+    data: &ItemData,
+    idat: &[u8],
+) -> Result<(), Refusal> {
+    let mut items: Vec<u32> = Vec::new();
+    if let Some(primary) = primary {
+        items.push(primary);
+    }
+    if let Some(alpha) = alpha_item(iprp)
+        && !items.contains(&alpha)
+    {
+        items.push(alpha);
+    }
+    for item in items {
+        if !item_has_property(iprp, item, b"av1C") {
+            continue;
+        }
+        let Some(segments) = item_segments(bytes, iloc, data, idat, item) else {
+            continue;
+        };
+        if !av1_stream_has_frame(&segments) {
+            return Err(Refusal::NoFrame { item });
+        }
+    }
+    Ok(())
+}
+
+/// The alpha item's id: the item an `ipma` entry gives an
+/// `auxC` property whose auxiliary type is the alpha URN,
+/// which is how mp4parse names it. `None` when no item is
+/// marked so, or the property table cannot be read.
+fn alpha_item(iprp: &[u8]) -> Option<u32> {
+    let mut ipco: Option<&[u8]> = None;
+    let mut pairs: Vec<(u32, u16)> = Vec::new();
+    each_box(iprp, |kind, body, _| match &kind {
+        b"ipco" => ipco = ipco.or(Some(body)),
+        b"ipma" => collect_ipma_pairs(body, &mut pairs),
+        _ => {}
+    });
+    let ipco = ipco?;
+    let mut alpha_index: Option<u16> = None;
+    let mut index: u16 = 1;
+    each_box(ipco, |kind, body, _| {
+        if &kind == b"auxC" && is_alpha_auxc(body) {
+            alpha_index = alpha_index.or(Some(index));
+        }
+        index = index.saturating_add(1);
+    });
+    let alpha_index = alpha_index?;
+    pairs
+        .iter()
+        .find(|(_, at)| *at == alpha_index)
+        .map(|(id, _)| *id)
+}
+
+/// Whether an `auxC` property body names the alpha auxiliary
+/// type: version and flags, then the type as a
+/// NUL-terminated string.
+fn is_alpha_auxc(body: &[u8]) -> bool {
+    let Some(rest) = body.get(4..) else {
+        return false;
+    };
+    let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    &rest[..end] == b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"
+}
+
+/// Add every (item, property index) pair an `ipma` box
+/// states to `out`, the [`collect_ipma`] read without the
+/// item filter, so a caller can find which item holds a
+/// property. Bounded, as that read is.
+fn collect_ipma_pairs(body: &[u8], out: &mut Vec<(u32, u16)>) {
+    let mut c = Cur::new(body);
+    let (Some(version), Some(flags)) = (c.uint(1), c.uint(3)) else {
+        return;
+    };
+    let assoc_bytes = if flags & 1 == 1 { 2 } else { 1 };
+    let index_bits = assoc_bytes * 8 - 1;
+    let Some(entry_count) = c.uint(4) else {
+        return;
+    };
+    for _ in 0..entry_count {
+        let id = if version == 0 { c.uint(2) } else { c.uint(4) };
+        let (Some(id), Some(assoc_count)) = (id, c.uint(1)) else {
+            return;
+        };
+        for _ in 0..assoc_count {
+            let Some(association) = c.uint(assoc_bytes) else {
+                return;
+            };
+            if out.len() < 4096 {
+                out.push((id as u32, (association & ((1u64 << index_bits) - 1)) as u16));
+            }
+        }
+    }
+}
+
+/// Whether `item`'s `ipma` associations name a property of
+/// the given kind in `ipco`, the [`primary_ispe`] walk read
+/// for a yes instead of a size.
+fn item_has_property(iprp: &[u8], item: u32, want: &[u8; 4]) -> bool {
+    let mut ipco: Option<&[u8]> = None;
+    let mut indices: Vec<u16> = Vec::new();
+    each_box(iprp, |kind, body, _| match &kind {
+        b"ipco" => ipco = ipco.or(Some(body)),
+        b"ipma" => collect_ipma(body, item, &mut indices),
+        _ => {}
+    });
+    let Some(ipco) = ipco else {
+        return false;
+    };
+    if indices.is_empty() {
+        return false;
+    }
+    let mut found = false;
+    let mut index: u16 = 1;
+    each_box(ipco, |kind, _, _| {
+        if &kind == want && indices.contains(&index) {
+            found = true;
+        }
+        index = index.saturating_add(1);
+    });
+    found
+}
+
+/// The byte ranges an item's extents name, as slices of the
+/// file (construction method 0) or of the `idat` payload
+/// (method 1), in extent order: the bytes the parser copies
+/// for the item. `None` when the item is not in the table,
+/// lists no extents, is built from other items, or a range
+/// falls outside the data it counts from: each is a case
+/// the parser decides, so the frame check stands down. The
+/// field read mirrors [`check_iloc`]'s.
+fn item_segments<'a>(
+    bytes: &'a [u8],
+    body: &[u8],
+    data: &ItemData,
+    idat: &'a [u8],
+    want: u32,
+) -> Option<Vec<&'a [u8]>> {
+    let mut c = Cur::new(body);
+    let version = c.uint(1)?;
+    if version > 2 || c.skip(3).is_none() {
+        return None;
+    }
+    let (sizes0, sizes1) = (c.uint(1)?, c.uint(1)?);
+    let offset_size = (sizes0 >> 4) as usize;
+    let length_size = (sizes0 & 0xf) as usize;
+    let base_offset_size = (sizes1 >> 4) as usize;
+    let index_size = (sizes1 & 0xf) as usize;
+    let widths = if version == 0 {
+        &[offset_size, length_size, base_offset_size][..]
+    } else {
+        &[offset_size, length_size, base_offset_size, index_size][..]
+    };
+    if widths.iter().any(|&s| !matches!(s, 0 | 4 | 8)) {
+        return None;
+    }
+    let id_bytes = if version == 2 { 4 } else { 2 };
+    let item_count = c.uint(id_bytes)?;
+    for _ in 0..item_count {
+        let item_id = c.uint(id_bytes)? as u32;
+        let method = if version == 0 {
+            0
+        } else {
+            (c.uint(2)? & 0xf) as u8
+        };
+        c.skip(2)?;
+        let base_offset = c.uint(base_offset_size)?;
+        let extent_count = c.uint(2)?;
+        let wanted = item_id == want && extent_count > 0 && method != 2;
+        let mut segments: Vec<&[u8]> = Vec::new();
+        for _ in 0..extent_count {
+            if version != 0 && c.skip(index_size).is_none() {
+                return None;
+            }
+            let (offset, len) = (c.uint(offset_size)?, c.uint(length_size)?);
+            let offset = base_offset.checked_add(offset)?;
+            if wanted {
+                let copies = if len == 0 {
+                    data.rest(method, offset)
+                } else {
+                    len
+                };
+                let start = usize::try_from(offset).ok()?;
+                let end = usize::try_from(offset.checked_add(copies)?).ok()?;
+                segments.push(match method {
+                    0 => bytes.get(start..end)?,
+                    1 => idat.get(start..end)?,
+                    _ => return None,
+                });
+            }
+        }
+        if item_id == want {
+            return if wanted { Some(segments) } else { None };
+        }
+    }
+    None
+}
+
+/// Whether an AV1 stream holds a complete frame: a frame
+/// OBU, or a frame header OBU (a redundant one counts) that
+/// a tile group OBU follows. The walk reads OBU headers
+/// only, skipping each payload by its stated size; a header
+/// with no size runs to the end of the stream, as dav1d
+/// reads it, so an unknown or reserved OBU in that position
+/// swallows whatever followed it, frame included. A stream
+/// that ends, runs out mid-header, or opens with a header
+/// whose forbidden bit is set holds no frame this walk can
+/// find.
+fn av1_stream_has_frame(segments: &[&[u8]]) -> bool {
+    let mut cur = SegCur {
+        segs: segments,
+        seg: 0,
+        at: 0,
+    };
+    let mut frame_header = false;
+    loop {
+        let Some(header) = cur.byte() else {
+            return false;
+        };
+        if header & 0x80 != 0 {
+            return false;
+        }
+        let kind = (header >> 3) & 0xF;
+        // An extension header byte follows the header when
+        // the extension flag is set.
+        if header & 0x04 != 0 && cur.byte().is_none() {
+            return false;
+        }
+        let size = if header & 0x02 != 0 {
+            // A leb128 size, at most eight bytes.
+            let mut value: u64 = 0;
+            let mut shift = 0;
+            loop {
+                let Some(byte) = cur.byte() else {
+                    return false;
+                };
+                value |= u64::from(byte & 0x7F) << shift;
+                if byte & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
+                if shift >= 63 {
+                    return false;
+                }
+            }
+            value
+        } else {
+            cur.remaining()
+        };
+        match kind {
+            // A frame OBU is a whole frame in one OBU.
+            6 => return true,
+            3 | 7 => frame_header = true,
+            // A tile group carries a frame header's tiles:
+            // together they are the frame.
+            4 if frame_header => return true,
+            _ => {}
+        }
+        cur.skip(size);
+    }
+}
+
+/// A byte cursor over an item's extent slices read as one
+/// stream, for [`av1_stream_has_frame`]: an OBU may span
+/// the join between two extents, as it may in the item the
+/// parser assembles. Allocates nothing.
+struct SegCur<'a> {
+    segs: &'a [&'a [u8]],
+    seg: usize,
+    at: usize,
+}
+
+impl SegCur<'_> {
+    fn byte(&mut self) -> Option<u8> {
+        while self.seg < self.segs.len() && self.at >= self.segs[self.seg].len() {
+            self.seg += 1;
+            self.at = 0;
+        }
+        let byte = *self.segs.get(self.seg)?.get(self.at)?;
+        self.at += 1;
+        Some(byte)
+    }
+
+    fn remaining(&self) -> u64 {
+        if self.seg >= self.segs.len() {
+            return 0;
+        }
+        let mut total = (self.segs[self.seg].len() - self.at) as u64;
+        for seg in &self.segs[self.seg + 1..] {
+            total += seg.len() as u64;
+        }
+        total
+    }
+
+    fn skip(&mut self, mut n: u64) {
+        while n > 0 && self.seg < self.segs.len() {
+            let avail = (self.segs[self.seg].len() - self.at) as u64;
+            if n < avail {
+                self.at += n as usize;
+                return;
+            }
+            n -= avail;
+            self.seg += 1;
+            self.at = 0;
+        }
+    }
 }
 
 /// The primary item's id, from `pitm` (both id widths).
@@ -812,10 +1164,12 @@ mod tests {
     }
 
     /// The layout an AVIF encoder writes: every container the
-    /// walk enters, each well formed.
+    /// walk enters, each well formed. The `mdat` holds a whole
+    /// minimal AV1 stream: a temporal delimiter, a sequence
+    /// header, and a frame, at the extent the `iloc` names.
     fn well_formed() -> Vec<u8> {
         let mut iloc = vec![0x44, 0x00];
-        iloc.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0x50, 0, 0, 0, 4]);
+        iloc.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0x0b, 0, 0, 0, 18]);
         concat(&[
             ftyp(b"mif1miaf"),
             meta(&[
@@ -845,7 +1199,13 @@ mod tests {
                     ]),
                 ),
             ]),
-            bx(b"mdat", &[0x12, 0, 0x0a, 0x08]),
+            bx(
+                b"mdat",
+                &[
+                    0x12, 0x00, 0x0a, 0x08, 0x3f, 0xc8, 0xbd, 0x21, 0x01, 0x0d, 0x06, 0xd0, 0x32,
+                    0x04, 0x66, 0xe6, 0x7b, 0x51,
+                ],
+            ),
         ])
     }
 
@@ -1647,6 +2007,94 @@ mod tests {
         assert_eq!(inspect(&retargeted).unwrap().primary_size, None);
     }
 
+    /// The decode fuzzer's timeout input: a valid AVIF (the
+    /// corpus's `avif-small`) whose item data gained one byte,
+    /// 0x40, at its head. That byte is an OBU header for an
+    /// unknown type with no size field, so dav1d skips it as a
+    /// stream-consuming OBU and swallows the frame behind it;
+    /// with nothing left to send and no picture made, the
+    /// decode waits forever. The screen refuses it here.
+    const FRAMELESS_INPUT: &[u8] = include_bytes!("../fuzz/corpus/decode/avif-no-frame");
+
+    #[test]
+    fn a_frameless_av1_stream_is_refused() {
+        let Err(EngineError::Decode(message)) = screen(FRAMELESS_INPUT) else {
+            panic!("the frameless input was not refused");
+        };
+        assert_eq!(
+            message,
+            "AVIF container refused: item 1 holds an AV1 stream with no complete frame"
+        );
+    }
+
+    #[test]
+    fn the_frameless_input_with_its_frame_restored_passes() {
+        // The seed both files share: the frameless input is
+        // this file with one byte inserted at the head of the
+        // item data, which sits at offset 242 in both, 46
+        // bytes long.
+        const VALID_INPUT: &[u8] = include_bytes!("../fuzz/corpus/decode/avif-small");
+        assert!(matches!(screen(VALID_INPUT).unwrap(), Cow::Borrowed(_)));
+        let mut restored = FRAMELESS_INPUT.to_vec();
+        restored[242..288].copy_from_slice(&VALID_INPUT[242..288]);
+        assert!(matches!(screen(&restored).unwrap(), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn the_frame_walk_finds_frames_and_only_frames() {
+        // Temporal delimiter, sequence header, frame.
+        assert!(av1_stream_has_frame(&[&[
+            0x12, 0x00, 0x0a, 0x08, 1, 2, 3, 4, 5, 6, 7, 8, 0x32, 0x04, 9, 10, 11, 12
+        ]]));
+        // A frame header a tile group follows is a frame split
+        // across two OBUs.
+        assert!(av1_stream_has_frame(&[&[
+            0x1a, 0x02, 0, 0, 0x22, 0x02, 0, 0
+        ]]));
+        // A sequence header alone holds no frame.
+        assert!(!av1_stream_has_frame(&[&[
+            0x0a, 0x08, 1, 2, 3, 4, 5, 6, 7, 8
+        ]]));
+        // An unknown OBU with no size runs to the end of the
+        // stream: the frame behind it is swallowed.
+        assert!(!av1_stream_has_frame(&[&[
+            0x40, 0x12, 0x00, 0x32, 0x04, 9, 10, 11, 12
+        ]]));
+        // The same OBU with a size is skipped, and the frame
+        // behind it counts.
+        assert!(av1_stream_has_frame(&[&[
+            0x42, 0x02, 0xaa, 0xbb, 0x32, 0x04, 9, 10, 11, 12
+        ]]));
+        // Empty, and a frame OBU split across two extents.
+        assert!(!av1_stream_has_frame(&[&[]]));
+        assert!(av1_stream_has_frame(&[&[0x32], &[0x04, 9, 10, 11, 12]]));
+    }
+
+    #[test]
+    fn the_alpha_item_is_found_by_its_auxc() {
+        let iprp = concat(&[
+            bx(
+                b"ipco",
+                &concat(&[
+                    bx(b"ispe", &full(0, &[0, 0, 0, 8, 0, 0, 0, 6])),
+                    bx(b"av1C", &[0x81, 0x3f, 0, 0]),
+                    bx(
+                        b"auxC",
+                        &full(0, b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0"),
+                    ),
+                ]),
+            ),
+            bx(
+                b"ipma",
+                &full(0, &[0, 0, 0, 2, 0, 1, 2, 0x81, 0x02, 0, 2, 2, 0x02, 0x83]),
+            ),
+        ]);
+        assert_eq!(alpha_item(&iprp), Some(2));
+        assert!(item_has_property(&iprp, 2, b"av1C"));
+        assert!(item_has_property(&iprp, 2, b"auxC"));
+        assert!(!item_has_property(&iprp, 1, b"auxC"));
+    }
+
     #[test]
     fn the_fuzz_seeds_are_refused_for_their_shapes() {
         // The decode corpus seeds one container per item-table
@@ -1857,6 +2305,23 @@ mod tests {
                 "{message}"
             );
             assert!(crate::engine::validate_source_image(FUZZER_INPUT).is_err());
+        }
+
+        #[test]
+        fn a_frameless_container_is_a_prompt_decode_error() {
+            // Before the refusal this input spun the decode
+            // forever: dav1d consumed the stream and waited for
+            // data that never comes. Both decode entries now
+            // return the refusal instead.
+            let Err(EngineError::Decode(message)) = crate::engine::decode_image(FRAMELESS_INPUT)
+            else {
+                panic!("the frameless input was not a decode error");
+            };
+            assert!(
+                message.ends_with("holds an AV1 stream with no complete frame"),
+                "{message}"
+            );
+            assert!(crate::engine::validate_source_image(FRAMELESS_INPUT).is_err());
         }
     }
 }
