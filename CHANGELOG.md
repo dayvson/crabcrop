@@ -74,6 +74,8 @@ All notable changes to crabcrop are recorded here. The format follows [Keep a Ch
 
 - `curve25519-dalek` moves from 5.0.0 to 5.1.0, which fixes RUSTSEC-2026-0620 (issues #847 and #848). The advisory concerns the crate's AVX-512 backend, which can return a wrong result for a scalar multiplication; crabcrop reaches the crate only through C2PA's Ed25519 code. The tree's other copy, 4.1.3, leaves with the c2pa 0.92.4 update (issue #852), so `.cargo/audit.toml` no longer ignores the advisory. The fuzz lock moves with the root lock.
 
+- `serde_json` moves from 1.0.154 to 1.0.157, which fixes RUSTSEC-2026-0649 and RUSTSEC-2026-0650 (issue #879). The first advisory concerns `RawValue` deserialization, which skipped JSON validation; the tree reads a source's metadata through `RawValue`. The second is a stack overflow when an untrusted, deeply nested document is parsed into a `Value`; `serde_json` parses request and configuration JSON across the server. The bump is in the lockfiles alone, and the fuzz lock moves with the root lock.
+
 ## [0.16.0] - 2026-11-26
 
 - This release starts a new cache epoch: the rendering version moves from 8 to 9, so every render cached before the upgrade is made again once (issue #793). Baseline JPEG files are smaller, and `contrast(0)` (issue #815), fixed-alignment JPEG crops (issue #785) and 16-bit sources bound for 8-bit output (issue #814) now render different bytes.
