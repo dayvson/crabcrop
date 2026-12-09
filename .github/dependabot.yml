@@ -5,9 +5,19 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # brotli is a test-only dependency kept on the major version c2pa
+    # builds (Cargo.toml says why), so a major bump of it alone adds a
+    # second brotli to the tree; it moves when c2pa's requirement does.
+    ignore:
+      - dependency-name: "brotli"
+        update-types: ["version-update:semver-major"]
     groups:
+      # jixel updates come as pull requests of their own, never inside
+      # the group (issue #706): each one needs the small-frame alpha
+      # tests (#670, #696) and a cache epoch for its byte change.
       cargo:
         patterns: ["*"]
+        exclude-patterns: ["jixel"]
 
   # fuzz/Cargo.lock mirrors the root lock (scripts/check_locks.py fails
   # CI when a shared package differs, issue #552), and the root entry's
