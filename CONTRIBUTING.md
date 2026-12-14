@@ -40,6 +40,8 @@ Running the server locally needs only a secret:
 CRABCROP_SECRET="$(openssl rand -hex 16)" cargo run
 ```
 
+That is a development build, which is right for trying a change. To judge speed or take a timing, use `cargo run --release` (issue #890).
+
 ## Testing
 
 Rust tests:

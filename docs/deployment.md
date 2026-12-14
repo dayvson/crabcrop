@@ -179,10 +179,12 @@ AVIF source decoding is behind the `avif-decode` cargo feature (off by default, 
 
 ```bash
 eval "$(bash scripts/build_dav1d.sh "$HOME/.cache/crabcrop-dav1d")"
-cargo build --features avif-decode
+cargo build --release --locked --features avif-decode
 ```
 
 The script downloads the dav1d release tarball for one pinned version, checks it against a pinned SHA-256 before it reads it, and builds a static library with meson and ninja pinned by hash. Its two exports point pkg-config at that build and make the link static. Do not use `SYSTEM_DEPS_DAV1D_BUILD_INTERNAL=always`: it makes dav1d-sys clone dav1d from code.videolan.org by ref name at build time, with no hash check (issue #596).
+
+The binary is `target/release/crabcrop`. `--release` compiles with optimization, as the repository's `Dockerfile` and `cargo install` do; a build without it is a development build, which trades speed for compile time and renders the same bytes more slowly (issue #890). `--locked` keeps the build on the dependency versions in `Cargo.lock`, as it does for `cargo install`.
 
 Which dav1d each artifact ships: the release binaries link dav1d 1.5.1, built by `scripts/build_dav1d.sh`. That covers the release tarballs, the shell installer, the Homebrew formula, and the `ghcr.io/dayvson/crabcrop` and `crabcrop-ai` images, which package the release binary. The from-source `Dockerfile` links Debian trixie's `libdav1d7` package: the same dav1d release, plus any fixes Debian backports to it. The pin follows trixie's version, so both image routes decode with the same dav1d release; RELEASING.md has the check that keeps them in step.
 
