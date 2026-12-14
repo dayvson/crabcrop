@@ -24,6 +24,20 @@ crabcrop is for sites and apps that serve the same images at many sizes and want
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/dayvson/crabcrop/releases/latest/download/crabcrop-installer.sh | sh
 ```
 
+**Homebrew** (macOS and Linux): the formula in crabcrop's tap installs the release binary, on x86_64 and arm64.
+
+```bash
+brew install crabcrop/tap/crabcrop
+```
+
+The tap is not one of Homebrew's own, so the command also trusts this one formula (Homebrew 6.0 and later), and at a terminal Homebrew asks first. To install by the short name instead, tap and trust the formula first:
+
+```bash
+brew tap crabcrop/tap
+brew trust --formula crabcrop/tap/crabcrop
+brew install crabcrop
+```
+
 **Docker:** the base image, and the AI variant with background removal and face detection on board:
 
 ```bash

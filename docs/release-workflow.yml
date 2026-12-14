@@ -22,7 +22,8 @@
 # checksum-pinned cargo-dist and rustup installs, and
 # hash-pinned pip tooling (issue #598). If `cargo dist
 # generate` rewrites the dist jobs, re-apply these changes
-# (and the crabcrop jobs at the bottom, as before),
+# (and the crabcrop jobs at the bottom, as before, with
+# publish-homebrew-tap for the Homebrew tap, issue #894),
 # including the host job's waits on the ai-models release
 # gate (issue #414) and on the release approval
 # (release-gate, issue #599), host's Homebrew formula step,
@@ -454,6 +455,10 @@ jobs:
       # the other assets, before the release is published: an
       # immutable release takes no new assets afterwards. A
       # prerelease gets none; the formula is for plain releases.
+      # Homebrew installs a formula from a tap only, so
+      # publish-homebrew-tap, at the bottom of this file, copies
+      # this file from the published release into the tap
+      # (issue #894).
       - name: Generate the Homebrew formula
         env:
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}
@@ -513,15 +518,16 @@ jobs:
 
   # The release approval (issue #599). Nothing is public until a
   # reviewer approves this job's `release` environment: host (the
-  # GitHub Release and the installer), build-images (GHCR) and the
-  # registry jobs all wait for it. It waits in turn for every build
-  # (the crates' included) and the AI gate, so the reviewer can
-  # inspect this run's artifacts first: the artifacts-* files host
-  # will publish, and pypi-dist. The registry jobs name the
-  # environment too, for its secrets, so they ask for a second
-  # approval once host has published, and publish-mcp-registry a
-  # third once publish-mcp is done (RELEASING.md). Pull request
-  # runs skip it.
+  # GitHub Release and the installer), build-images (GHCR), the
+  # registry jobs and publish-homebrew-tap (the Homebrew tap) all
+  # wait for it. It waits in turn for every build (the crates'
+  # included) and the AI gate, so the reviewer can inspect this
+  # run's artifacts first: the artifacts-* files host will
+  # publish, and pypi-dist. The registry jobs and
+  # publish-homebrew-tap name the environment too, for its
+  # secrets, so they ask for a second approval once host has
+  # published, and publish-mcp-registry a third once publish-mcp
+  # is done (RELEASING.md). Pull request runs skip it.
   release-gate:
     name: Release approval (the GitHub Release, the images and the packages)
     needs:
@@ -897,3 +903,45 @@ jobs:
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_TOKEN }}
+
+  # The Homebrew tap (issue #894): the crabcrop.rb that host
+  # attached to the release, put in the repository
+  # crabcrop/homebrew-tap as Formula/crabcrop.rb, the file
+  # `brew install crabcrop/tap/crabcrop` reads. Homebrew installs
+  # a formula from a tap only, never from a file or a URL, so the
+  # release's copy alone installs nothing. The script downloads
+  # crabcrop.rb and sha256.sum from the published release, checks
+  # that the formula names that release's four tarballs with
+  # their digests and is the text scripts/release_formula.py
+  # prints for them, and writes the file through the GitHub API.
+  # It skips a prerelease, which has no formula, and a tap that
+  # already holds the file, so re-running the failed job writes
+  # nothing twice, and it never moves the tap back to an older
+  # release. The tap belongs to the crabcrop organization, where
+  # this workflow's own token cannot write: HOMEBREW_TAP_TOKEN is
+  # a fine-grained token for that one repository (Contents: read
+  # and write), a secret to keep in this environment
+  # (RELEASING.md, Repository settings). Without it the job stops
+  # before it reads or writes anything and says so. The job
+  # starts with the registry jobs once host has published, so
+  # their approval covers it.
+  publish-homebrew-tap:
+    name: Publish the Homebrew formula to the tap
+    needs:
+      - plan
+      - host
+    if: ${{ !github.event.pull_request }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Put crabcrop.rb in the tap
+        run: python3 scripts/publish_homebrew_tap.py --tag "$RELEASE_TAG"
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}

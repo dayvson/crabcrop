@@ -715,7 +715,7 @@ class ReleaseLayout(unittest.TestCase):
         self.assertIn("release-gate", self.jobs["host"]["needs"])
         self.assertIn("needs.release-gate.result == 'success'", cw.conjuncts(self.jobs["host"]["if"]))
         self.assertEqual(self.jobs["build-images"]["needs"], "host")
-        for job in ("publish-crate", "publish-npm", "publish-mcp", "publish-pypi", "publish-mcp-registry"):
+        for job in ("publish-crate", "publish-npm", "publish-mcp", "publish-pypi", "publish-mcp-registry", "publish-homebrew-tap"):
             self.assertIn("host", self.jobs[job]["needs"])
             self.assertEqual(self.jobs[job]["environment"], "release")
 
@@ -762,6 +762,32 @@ class ReleaseLayout(unittest.TestCase):
         self.assertIn('-C "$RUNNER_TEMP/mcp-publisher" mcp-publisher', install["run"])
         self.assertEqual([step["name"] for step in job["steps"] if cw.secret_names(step)], ["Publish server.json"])
         self.assertIn("timeout-minutes", job)
+
+    def test_the_tap_gets_the_formula_once_the_release_is_published(self):
+        # Issue #894: the script downloads crabcrop.rb from the published
+        # release, so the job waits for host and for nothing else that
+        # publishes, and the tap's token reaches the one step that runs it.
+        job = self.jobs["publish-homebrew-tap"]
+        self.assertEqual(job["needs"], ["plan", "host"])
+        self.assertEqual(job["if"], self.jobs["publish-crate"]["if"])
+        self.assertEqual(job["permissions"], {"contents": "read"})
+        self.assertIn("timeout-minutes", job)
+        # An `env:` on the job would hand the token to the checkout step too.
+        self.assertNotIn("env", job)
+        checkout, publish = job["steps"]
+        self.assertRegex(checkout["uses"], r"^actions/checkout@[0-9a-f]{40}$")
+        self.assertEqual(checkout["with"], {"persist-credentials": "false"})
+        self.assertEqual(publish["name"], "Put crabcrop.rb in the tap")
+        self.assertEqual(publish["run"], 'python3 scripts/publish_homebrew_tap.py --tag "$RELEASE_TAG"')
+        self.assertEqual(
+            publish["env"],
+            {"RELEASE_TAG": "${{ needs.plan.outputs.tag }}", "HOMEBREW_TAP_TOKEN": "${{ secrets.HOMEBREW_TAP_TOKEN }}"},
+        )
+        self.assertEqual(cw.secret_names(job), ["HOMEBREW_TAP_TOKEN"])
+        self.assertTrue((ROOT / "scripts" / "publish_homebrew_tap.py").is_file())
+        # No other job can read the token.
+        readers = [name for name, other in self.jobs.items() if "HOMEBREW_TAP_TOKEN" in cw.secret_names(other)]
+        self.assertEqual(readers, ["publish-homebrew-tap"])
 
     def test_pull_requests_skip_the_approval(self):
         self.assertIn("needs.plan.outputs.publishing == 'true'", cw.conjuncts(self.jobs["release-gate"]["if"]))

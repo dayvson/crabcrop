@@ -7,8 +7,10 @@ members = ["cargo:."]
 cargo-dist-version = "0.33.1"
 # CI backends to support
 ci = "github"
-# The installers to generate for each app (shell installer; the Homebrew
-# formula is generated from the release checksums, see RELEASING.md)
+# The installers to generate for each app: the shell installer alone.
+# dist's own Homebrew installer is not used: scripts/release_formula.py
+# generates the formula from the release checksums, and the release
+# workflow puts it in the tap, crabcrop/homebrew-tap (see RELEASING.md)
 installers = ["shell"]
 # Target platforms to build apps for (Rust target-triple syntax)
 # Servers and developer machines: Linux and macOS, both architectures.

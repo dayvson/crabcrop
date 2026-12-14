@@ -44,6 +44,7 @@ EXAMPLES = {
     "scripts/test_check_notices.py": "made-up third-party crates cargo-about lists",
     "scripts/test_publish_crates.py": "made-up crates.io index entries",
     "scripts/test_publish_mcp_registry.py": "made-up MCP registry listings",
+    "scripts/test_publish_homebrew_tap.py": "made-up releases and the formula a tap holds",
     # Generated from Cargo.lock, the workspace's own crates left out, so
     # every version in it is a third-party crate's (issue #682).
     "THIRD-PARTY-NOTICES.md": "third-party crates' own versions",
