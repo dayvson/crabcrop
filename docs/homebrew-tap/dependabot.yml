@@ -1,0 +1,13 @@
+# Proposes a newer commit for the one action the `tests` workflow pins.
+# The pull request runs that workflow, so a new pin is tried before it
+# lands. The content is what `brew tap-new` writes for a new tap.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns:
+          - "*"

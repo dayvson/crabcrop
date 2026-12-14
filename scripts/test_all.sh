@@ -116,11 +116,13 @@ step "Rendering version (a corpus re-baseline since the last release tag raises 
 python3 scripts/check_rendering_version.py ${GITHUB_ACTIONS:+--strict}
 python3 scripts/test_check_rendering_version.py
 
-step "Release scripts (the preflight checks, creating or updating the GitHub Release, and publishing the crates and the MCP registry entry)"
+step "Release scripts (the preflight checks, the Homebrew formula, creating or updating the GitHub Release, and publishing the crates, the MCP registry entry and the formula to the Homebrew tap)"
 python3 scripts/test_release_preflight.py
+python3 scripts/test_release_formula.py
 python3 scripts/test_publish_github_release.py
 python3 scripts/test_publish_crates.py
 python3 scripts/test_publish_mcp_registry.py
+python3 scripts/test_publish_homebrew_tap.py
 
 step "Docs sync (env vars, error codes, filters and the CHANGELOG heading match the code, and the changelog fragments assemble)"
 python3 scripts/check_docs.py
