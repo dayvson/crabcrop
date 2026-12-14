@@ -13,7 +13,7 @@ at a newer release and a tap GitHub will not show write nothing. Every
 run, whatever its case, also asserts that the token is in nothing
 printed and went only to api.github.com, in the Authorization header.
 The last cases send real requests to a server on this machine, one of
-them the whole job's, with the fake GitHub behind that server; two get
+them the whole job's, with the fake GitHub behind that server; some get
 an answer that ends early, or none at all. Run directly:
 python3 scripts/test_publish_homebrew_tap.py
 """
@@ -471,7 +471,11 @@ class PublishHomebrewTap(unittest.TestCase):
                 github = GitHub(tap=formula("1.2.2"), read=status)
                 code, _, err = self.run_job(github)
                 self.assertEqual(code, 1)
-                self.assertIn(f"GitHub answered {status} for {PATH} in {TAP} (GitHub: Server Error), so it is unknown what the tap holds", err)
+                self.assertIn(
+                    f"GitHub answered {status} for {PATH} in {TAP} (GitHub: Server Error), so it is unknown what the tap holds; "
+                    "re-run the failed job\n",
+                    err,
+                )
                 self.assertEqual(github.writes, [])
 
     def test_an_answer_that_is_no_file_is_not_replaced(self):
@@ -520,6 +524,11 @@ class PublishHomebrewTap(unittest.TestCase):
                 code, _, err = self.run_job(github)
                 self.assertEqual(code, 1)
                 self.assertIn(f"GitHub answered {status} to the write of {PATH} in {TAP} (GitHub: Server Error): {hint}", err)
+                # GitHub answers 403 while it limits requests too, and
+                # only that answer gets the other causes.
+                others = "If GitHub's words name a rate limit instead, the token is fine: wait, then re-run the failed job. "
+                others += "If they name a rule on the tap's branch, change the rule (RELEASING.md, The tap's first formula)\n"
+                self.assertEqual(err.endswith(f", and re-run this job. {others}"), status == 403, err)
                 self.assertEqual((len(github.writes), github.tap), (1, old))
                 # Nothing is read back after a write that failed.
                 self.assertEqual(github.api()[-1], f"PUT {CONTENTS}")
@@ -560,6 +569,34 @@ class PublishHomebrewTap(unittest.TestCase):
                 self.assertIn(f"GitHub took the write of {PATH}, but {TAP} has not shown those bytes within 0 s; re-run the failed job", err)
                 self.assertEqual(github.api()[-2:], [f"PUT {CONTENTS}", f"GET {CONTENTS}"])
 
+    def test_a_read_back_github_cannot_show_says_the_write_was_taken(self):
+        github = GitHub(tap=formula("1.2.2"))
+        fake = github.request
+
+        def request(method, url, headers=None, body=None):
+            if github.writes and (method, url) == ("GET", CONTENTS):
+                github.requests.append((method, url, dict(headers or {}), body))
+                return answer(502, message="Server Error")
+            return fake(method, url, headers, body)
+
+        github.request = request
+        code, _, err = self.run_job(github)
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            err,
+            f"publish_homebrew_tap.py: GitHub took the write of {PATH}, but {TAP} could not be read back afterwards "
+            f"(GitHub answered 502 for {PATH} in {TAP} (GitHub: Server Error), so it is unknown what the tap holds); "
+            "re-run the failed job, which reads the tap again and writes only what is missing\n",
+        )
+        self.assertEqual((len(github.writes), github.tap), (1, formula()))
+        self.assertEqual(github.api()[-2:], [f"PUT {CONTENTS}", f"GET {CONTENTS}"])
+        # The re-run finds the release's bytes there and writes nothing.
+        github.request = fake
+        code, lines, err = self.run_job(github)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(lines, [f"{TAP} already has the crabcrop.rb of release v1.2.3 as {PATH}; nothing to publish"])
+        self.assertEqual(len(github.writes), 1)
+
     def test_the_read_back_waits_for_github_to_show_the_write(self):
         github = GitHub(tap=formula("1.2.2"), lag=2)
         code, lines, err = self.run_job(github, wait="60")
@@ -588,6 +625,50 @@ class PublishHomebrewTap(unittest.TestCase):
         self.assertLessEqual(len(said), 220)
         for nothing in (None, [], {"message": ""}, {"message": 7}, {"documentation_url": "https://docs.github.com"}):
             self.assertEqual(pt.said(nothing, TOKEN), "")
+
+    def test_githubs_words_with_a_piece_of_the_token_are_withheld(self):
+        withheld = " (GitHub's words are withheld: they repeat part of the token)"
+        echoes = {
+            "broken over two lines": f"Bad credentials. Authorization: Bearer {TOKEN[:30]}\n{TOKEN[30:]}",
+            "broken by a space": f"Bad credentials for {TOKEN[:20]} {TOKEN[20:]}",
+            "its first half": f"Bad credentials for {TOKEN[:23]}",
+            "its last characters": f"Bad credentials for ...{TOKEN[-12:]}",
+            "a whole copy and half of another": f"Bad credentials for {TOKEN} and {TOKEN[:23]}",
+        }
+        for case, message in echoes.items():
+            with self.subTest(case=case):
+                self.assertEqual(pt.said({"message": message}, TOKEN), withheld)
+        # The start every token of its kind has is no part of the
+        # secret, and words that name it alone are quoted.
+        self.assertEqual(
+            pt.said({"message": "Tokens that start with github_pat_ need the organization's approval"}, TOKEN),
+            " (GitHub: Tokens that start with github_pat_ need the organization's approval)",
+        )
+        self.assertEqual(pt.said({"message": f"Bad credentials for {TOKEN}"}, TOKEN), " (GitHub: Bad credentials for [token])")
+
+    def test_a_broken_copy_of_the_token_in_githubs_answer_is_not_printed(self):
+        # The whole job, under Actions and outside: run_job looks for
+        # the token's pieces in everything printed.
+        for actions in (False, True):
+            with self.subTest(actions=actions):
+                github = GitHub()
+                fake = github.request
+
+                def request(method, url, headers=None, body=None, fake=fake, github=github):
+                    if (method, url) == ("GET", REPOSITORY):
+                        github.requests.append((method, url, dict(headers or {}), body))
+                        return answer(401, message=f"Bad credentials. Authorization: Bearer {TOKEN[:30]}\n{TOKEN[30:]}")
+                    return fake(method, url, headers, body)
+
+                github.request = request
+                code, _, err = self.run_job(github, actions=actions)
+                self.assertEqual(code, 1)
+                self.assertIn(
+                    f"GitHub answered 401 for the tap repository {TAP} (GitHub's words are withheld: they repeat part of the token): "
+                    "GitHub does not take HOMEBREW_TAP_TOKEN",
+                    self.stdout if actions else err,
+                )
+                self.assertEqual(github.writes, [])
 
     def test_a_failure_under_actions_is_an_annotation(self):
         github = GitHub(repository=404)
@@ -675,6 +756,10 @@ class Recorder(http.server.BaseHTTPRequestHandler):
         "/short": (200, {"Content-Length": "9"}, b"the "),
         # Four bytes in one chunk, and a length the chunks do not have.
         "/chunked": (200, {"Transfer-Encoding": "chunked", "Content-Length": "9"}, b"4\r\nthe \r\n0\r\n\r\n"),
+        # A chunk of nine bytes that ends after four, and a whole chunk
+        # that no last chunk follows.
+        "/chunk-cut": (200, {"Transfer-Encoding": "chunked"}, b"9\r\nthe "),
+        "/chunks-unended": (200, {"Transfer-Encoding": "chunked"}, b"4\r\nthe \r\n"),
     }
 
     def answer(self):
@@ -812,6 +897,19 @@ class Requests(unittest.TestCase):
         # ends where its last chunk says: a cut there is the reader's to tell.
         self.assertEqual(pt.http_request("GET", f"{self.base}/file"), (200, b"the file\n"))
         self.assertEqual(pt.http_request("GET", f"{self.base}/chunked"), (200, b"the "))
+
+    def test_a_chunked_answer_cut_short_is_a_refusal(self):
+        # The host was reached and answered, so this is not the
+        # refusal of a host that could not be reached.
+        for path in ("/chunk-cut", "/chunks-unended"):
+            for headers in ({}, {"Authorization": f"Bearer {TOKEN}"}):
+                with self.subTest(path=path, headers=sorted(headers)):
+                    with self.assertRaises(pt.Refusal) as caught:
+                        pt.http_request("GET", f"{self.base}{path}", headers)
+                    self.assertEqual(
+                        str(caught.exception),
+                        f"{self.base}{path} sent part of its answer and then ended it, so its answer is cut short; re-run the failed job",
+                    )
 
     def test_a_host_that_never_answers_is_a_refusal(self):
         # It takes the request and holds it, so only the script's own

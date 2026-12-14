@@ -55,7 +55,7 @@ crabcrop's own `LICENSE`, `README.md` and `CHANGELOG.md` are in the formula's di
 ## Supported platforms
 
 - macOS on arm64 (Apple silicon) and x86_64 (Intel).
-- Linux with glibc on arm64 and x86_64. The release binaries are built on Ubuntu 22.04 and need glibc 2.35 or newer.
+- Linux with glibc on arm64 and x86_64. The release binaries are built on Ubuntu 22.04 and need glibc 2.35 or newer. With a system glibc older than 2.39, such as Ubuntu 22.04's, Homebrew also installs its own glibc and gcc with the first formula it installs, and its [Support Tiers](https://docs.brew.sh/Support-Tiers) page calls such a system Tier 2.
 
 The formula compiles nothing, but it has no bottle, and Homebrew asks for developer tools before it installs such a formula: the Command Line Tools for Xcode (`xcode-select --install`) or Xcode on macOS, and a system C compiler on Linux ([Homebrew on Linux](https://docs.brew.sh/Homebrew-on-Linux#requirements)).
 

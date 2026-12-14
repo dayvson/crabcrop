@@ -126,8 +126,10 @@ def formula(version, sums, sums_path="sha256.sum"):
     # every URL carries, and `brew audit --strict` calls a line that
     # repeats it redundant. The `livecheck` block follows the release
     # GitHub marks as latest, which is never a prerelease: without it
-    # Homebrew reads the tags, where a prerelease's tag would count as
-    # the newest version, and a tag exists before its release does.
+    # Homebrew reads the tags, and a tag exists before its release
+    # does. Reading the tags, Homebrew leaves out one spelled alpha,
+    # beta, rc and the like, so v0.18.0-rc.1 would not count as the
+    # newest version; a prerelease spelled another way would.
     head = f'''class Crabcrop < Formula
   desc "On-demand image optimization service"
   homepage "https://crabcrop.org"

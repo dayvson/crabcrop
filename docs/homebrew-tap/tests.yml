@@ -58,11 +58,20 @@ jobs:
   install:
     # The runners crabcrop's release builds each tarball on. The two
     # Ubuntu 22.04 ones have glibc 2.35, the oldest the Linux binaries
-    # run with. The macOS x86_64 entry goes when Homebrew ends its
-    # support for Intel Macs, which its Support Tiers page expects in
-    # or after September 2027, or when GitHub retires the runner,
-    # whichever comes first: with `stable: true` the job would then
-    # fail for a reason the formula does not have.
+    # run with. That is older than the 2.39 Homebrew's first support
+    # tier asks for, so on those two Homebrew installs its own glibc
+    # and gcc before the formula (its Support Tiers page calls such a
+    # system Tier 2), and no entry covers Linux with glibc 2.39 or
+    # newer, where Homebrew installs crabcrop alone. GitHub has
+    # announced the end of its Ubuntu 22.04 runners
+    # (actions/runner-images issue 14254): when crabcrop's release
+    # moves its Linux builds to a newer runner, move these two entries
+    # with it, and what the README says of glibc. The macOS x86_64
+    # entry goes when Homebrew ends its support for Intel Macs, which
+    # its Support Tiers page expects in or after September 2027, or
+    # when GitHub retires the runner, whichever comes first: with
+    # `stable: true` the job would then fail for a reason the formula
+    # does not have.
     strategy:
       fail-fast: false
       matrix:

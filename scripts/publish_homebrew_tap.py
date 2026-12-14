@@ -135,6 +135,10 @@ def http_request(method, url, headers=None, body=None):
             data = response.read(LIMIT + 1)
             sized = "Transfer-Encoding" not in response.headers
             announced = response.headers.get("Content-Length", "")
+    except http.client.IncompleteRead as err:
+        # Before the clause below, which would take it as well: the
+        # host was reached and answered, in chunks that ended early.
+        raise Refusal(f"{url} sent part of its answer and then ended it, so its answer is cut short; re-run the failed job") from err
     except (urllib.error.URLError, http.client.HTTPException, OSError) as err:
         raise Refusal(f"could not reach {url}: {' '.join(str(err).split())}") from err
     # read() returns what arrived when the connection ends before the
@@ -273,11 +277,23 @@ def github(request, method, path, token, payload=None):
 
 
 def said(answer, token):
-    """GitHub's own words for a refusal, on one line and without the token; empty when it gave none."""
+    """GitHub's own words for a refusal, on one line and without the token; empty when it gave none.
+
+    A whole copy of the token is replaced. Words that still carry eight
+    characters in a row of it once their white space is gone, as a copy
+    broken over two lines or half of one would, are not quoted at all.
+    """
     message = answer.get("message") if isinstance(answer, dict) else None
     if not isinstance(message, str) or not message.strip():
         return ""
-    return f" (GitHub: {' '.join(message.split()).replace(token, '[token]')[:200]})"
+    words = " ".join(message.split()).replace(token, "[token]")
+    # The start every token of its kind has is no part of the secret,
+    # and GitHub's words may name it.
+    secret = re.sub(r"\A(?:github_pat|gh[a-z])_", "", token) or token
+    packed = "".join(words.split())
+    if any(secret[at : at + 8] in packed for at in range(max(1, len(secret) - 7))):
+        return " (GitHub's words are withheld: they repeat part of the token)"
+    return f" (GitHub: {words[:200]})"
 
 
 def check_tap(request, tap, token):
@@ -304,7 +320,10 @@ def tap_file(request, tap, path, token):
     if status == 404:
         return None, None
     if status != 200:
-        raise Refusal(f"GitHub answered {status} for {path} in {tap}{said(answer, token)}, so it is unknown what the tap holds")
+        raise Refusal(
+            f"GitHub answered {status} for {path} in {tap}{said(answer, token)}, so it is unknown what the tap holds; "
+            "re-run the failed job"
+        )
     try:
         if answer["type"] != "file" or answer["encoding"] != "base64" or not re.fullmatch(r"[0-9a-f]{40,64}", answer["sha"]):
             raise ValueError
@@ -326,7 +345,9 @@ def write_tap_file(request, tap, path, token, version, data, sha):
     no_write = f"the token may not write there: give it Contents read and write on {tap} {settings}"
     why = {
         401: f"GitHub does not take HOMEBREW_TAP_TOKEN: replace the secret {settings}",
-        403: no_write,
+        # GitHub also answers 403 while it limits a client's requests.
+        403: f"{no_write}. If GitHub's words name a rate limit instead, the token is fine: wait, then re-run the failed job. "
+        "If they name a rule on the tap's branch, change the rule (RELEASING.md, The tap's first formula)",
         404: no_write,
         409: "the file changed in the tap while this job ran, or a rule on the tap's branch refuses a direct commit: re-running "
         "the failed job gets past the first, and the second needs the rule changed (RELEASING.md, The tap's first formula)",
@@ -378,8 +399,20 @@ def publish(version, tap=TAP, path=TAP_FORMULA, token="", request=http_request, 
             )
         out(f"putting the crabcrop.rb of release v{version} in {tap} as {path}, in place of {spelled(current)}")
     write_tap_file(request, tap, path, token, version, data, sha)
+
+    def read_back():
+        try:
+            return tap_file(request, tap, path, token)[0]
+        except Refusal as err:
+            # The write was taken, which the reason alone does not say.
+            why = str(err).removesuffix("; re-run the failed job")
+            raise Refusal(
+                f"GitHub took the write of {path}, but {tap} could not be read back afterwards ({why}); "
+                "re-run the failed job, which reads the tap again and writes only what is missing"
+            ) from err
+
     deadline = time.monotonic() + wait
-    while tap_file(request, tap, path, token)[0] != data:
+    while read_back() != data:
         if time.monotonic() >= deadline:
             raise Refusal(
                 f"GitHub took the write of {path}, but {tap} has not shown those bytes within {wait} s; "
