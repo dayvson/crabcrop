@@ -206,7 +206,7 @@ pub async fn serve_connections(
         let accepted = tokio::select! {
             biased;
             () = stop.cancelled() => break,
-            accepted = listener.accept() => accepted,
+            accepted = accept(&listener) => accepted,
         };
         let (stream, peer) = match accepted {
             Ok(accepted) => accepted,
@@ -254,6 +254,24 @@ pub async fn serve_connections(
     drop(listener);
     connections.close();
     connections.wait().await;
+}
+
+/// The next connection on `listener`, with Nagle's algorithm
+/// off (issue #891). An HTTP/2 response goes out as one write
+/// for each DATA frame, and with the algorithm on, a short
+/// write behind one the client has not acknowledged yet
+/// waits for that acknowledgement, which a client may hold
+/// back for about 40 ms: a cached 20.7 KB answer took 42 ms
+/// on loopback, and takes 0.3 ms without the wait. Nothing
+/// here needs the algorithm: a response's head leaves in one
+/// vectored write with its body, or over HTTP/2 with its
+/// first DATA frame, and every later write carries a whole
+/// frame. A socket that refuses the option is served as it
+/// is.
+async fn accept(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
+    let (stream, peer) = listener.accept().await?;
+    let _ = stream.set_nodelay(true);
+    Ok((stream, peer))
 }
 
 /// A client, as the per-client share counts it: an IPv4

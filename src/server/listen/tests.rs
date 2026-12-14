@@ -22,8 +22,8 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ClientKey, ConnectionLimits, Frames, RequestsInFlight, Running, Sending, Watch, bind_listener,
-    serve_connection, serve_connections,
+    ClientKey, ConnectionLimits, Frames, RequestsInFlight, Running, Sending, Watch, accept,
+    bind_listener, serve_connection, serve_connections,
 };
 use crate::test_support::Rng;
 
@@ -1367,4 +1367,24 @@ async fn the_watch_follows_the_named_orders_of_events() {
             "script {n}"
         );
     }
+}
+
+#[tokio::test]
+async fn an_accepted_connection_has_nagles_algorithm_off() {
+    // Issue #891: the accept loop served each socket as the
+    // kernel handed it out, with Nagle's algorithm on, and
+    // an HTTP/2 answer of more than one DATA frame waited
+    // about 40 ms for the client's delayed acknowledgement.
+    // The loop takes its connections through `accept`, which
+    // turns the algorithm off.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // What the kernel hands out: the algorithm on.
+    let _first = TcpStream::connect(addr).await.unwrap();
+    let (as_handed_out, _) = listener.accept().await.unwrap();
+    assert!(!as_handed_out.nodelay().unwrap());
+    let client = TcpStream::connect(addr).await.unwrap();
+    let (stream, peer) = accept(&listener).await.unwrap();
+    assert!(stream.nodelay().unwrap());
+    assert_eq!(peer, client.local_addr().unwrap());
 }
