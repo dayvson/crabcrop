@@ -256,7 +256,7 @@ turbojpeg = { version = "1.5", default-features = false, features = ["require-si
 # there (the service targets Linux and macOS). Optional so a
 # `--no-default-features` build drops it for the system allocator.
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = { version = "0.7", optional = true }
+tikv-jemallocator = { version = "0.8", optional = true }
 
 [dev-dependencies]
 # Brotli streams for the C2PA store tests in src/provenance,
