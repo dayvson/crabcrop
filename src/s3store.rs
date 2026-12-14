@@ -216,6 +216,8 @@ impl Payload {
 
     /// `bytes` with their digest, taken here.
     fn hashed(bytes: Vec<u8>) -> Self {
+        #[cfg(test)]
+        BODIES_HASHED.set(BODIES_HASHED.get() + 1);
         let sha256 = hex::encode(Sha256::digest(&bytes));
         Payload { bytes, sha256 }
     }
@@ -236,6 +238,14 @@ impl Payload {
             .await
             .ok()
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many bodies [`Payload::hashed`] has hashed on this
+    /// thread, so a test can see which thread hashes a write's
+    /// body.
+    static BODIES_HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How [`S3Store::send`] bounds one request (issue #550).
@@ -6854,58 +6864,67 @@ mod tests {
         (ready_rx.recv().unwrap(), seen_rx, stop_tx)
     }
 
-    #[tokio::test]
-    async fn large_writes_hash_off_the_runtime_and_sign_the_same_digest() {
+    #[test]
+    fn large_writes_hash_off_the_runtime_and_sign_the_same_digest() {
         // Issue #709: the whole-body SHA-256 of a write ran on a
         // runtime worker, and so did an entry's serialization,
         // which copies and MACs every byte: a large write held
         // the worker, and everything queued on it, for as long
-        // as they took. They run on the blocking pool now, so a
-        // ticker on this single-threaded runtime keeps ticking
-        // through a large raw write and a large entry write, and
-        // the store still receives the digest of the bytes it
-        // gets.
+        // as they took. They run on the blocking pool now. The
+        // runtime here is this thread and a pool of one thread,
+        // and each thread counts the bodies it hashes and the
+        // entries it serializes: through a large raw write and
+        // a large entry write this thread does neither, the
+        // pool's thread does both hashes and the serialization,
+        // and the store still receives the digest of the bytes
+        // it gets. The counts do not depend on how busy the host
+        // is. The runtime's longest pause against the time of
+        // one hash, which the test compared before, did, and a
+        // busy host failed it (issue #895).
         const BODY: usize = 16 * 1024 * 1024;
-        let (endpoint, seen, stop) = start_hashless_store();
-        let s = store(&endpoint);
-        let raw = vec![0x5au8; BODY];
-        let entry = image(&vec![0xa5u8; BODY], &[]);
-        // What the hash alone costs here, in this build.
-        let hashed = Instant::now();
-        let _ = Sha256::digest(&raw);
-        let hash_time = hashed.elapsed();
-        let worst = Arc::new(std::sync::Mutex::new(std::time::Duration::ZERO));
-        let ticking = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let ticker = {
-            let (worst, ticking) = (worst.clone(), ticking.clone());
-            tokio::spawn(async move {
-                let mut last = Instant::now();
-                while ticking.load(std::sync::atomic::Ordering::SeqCst) {
-                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-                    let now = Instant::now();
-                    let mut worst = worst.lock().unwrap();
-                    *worst = (*worst).max(now - last);
-                    last = now;
-                }
-            })
-        };
-        assert!(s.put_raw("big.bin", raw.clone()).await);
-        s.put("big", &entry).await;
-        ticking.store(false, std::sync::atomic::Ordering::SeqCst);
-        ticker.await.unwrap();
-        let worst = *worst.lock().unwrap();
-        assert!(
-            worst < hash_time / 2,
-            "the runtime stalled {worst:?}; one hash takes {hash_time:?}"
-        );
-        assert_eq!(s.errors(), 0);
-        let (digest, body) = seen.recv().unwrap();
-        assert_eq!(body, raw);
-        assert_eq!(digest, Some(hex::encode(Sha256::digest(&raw))));
-        let (digest, body) = seen.recv().unwrap();
-        assert_eq!(body, serialize_entry("big", &entry, &test_entry_key()));
-        assert_eq!(digest, Some(hex::encode(Sha256::digest(&body))));
-        let _ = stop.send(());
+        /// The bodies hashed and the entries serialized on the
+        /// calling thread so far.
+        fn work_here() -> (usize, usize) {
+            (
+                BODIES_HASHED.get(),
+                crate::storage::ENTRIES_SERIALIZED.get(),
+            )
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            // One pool thread, kept for the whole test, so its
+            // counts are all of the pool's.
+            .max_blocking_threads(1)
+            .thread_keep_alive(Duration::from_secs(60 * 60))
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (endpoint, seen, stop) = start_hashless_store();
+            let s = store(&endpoint);
+            let raw = vec![0x5au8; BODY];
+            let entry = image(&vec![0xa5u8; BODY], &[]);
+            let before = work_here();
+            assert!(s.put_raw("big.bin", raw.clone()).await);
+            s.put("big", &entry).await;
+            assert_eq!(
+                work_here(),
+                before,
+                "(bodies hashed, entries serialized) on the runtime's thread"
+            );
+            assert_eq!(
+                tokio::task::spawn_blocking(work_here).await.unwrap(),
+                (2, 1),
+                "(bodies hashed, entries serialized) on the pool's thread"
+            );
+            assert_eq!(s.errors(), 0);
+            let (digest, body) = seen.recv().unwrap();
+            assert_eq!(body, raw);
+            assert_eq!(digest, Some(hex::encode(Sha256::digest(&raw))));
+            let (digest, body) = seen.recv().unwrap();
+            assert_eq!(body, serialize_entry("big", &entry, &test_entry_key()));
+            assert_eq!(digest, Some(hex::encode(Sha256::digest(&body))));
+            let _ = stop.send(());
+        });
     }
 
     /// A container credentials endpoint for the refresh tests:

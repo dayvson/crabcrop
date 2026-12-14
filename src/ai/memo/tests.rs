@@ -204,6 +204,21 @@ fn concurrent_lookups_and_results_keep_the_memo_whole() {
     // Eight threads look up and remember 64 keys in a memo
     // of 16: every hit is the value its key was given, and
     // the memo ends within its capacity with no key twice.
+    //
+    // A thread that remembers a key looks for it again at
+    // once, which makes a hit certain however the threads
+    // take turns. Unless some lookup has hit before it, the
+    // first of those second looks, across all the threads,
+    // finds its key: since its thread remembered the key,
+    // each of the other seven has remembered one key at
+    // most, or its own second look would have come first,
+    // and seven newer keys leave it inside a memo of 16.
+    // Without the second look, a hit was a key another
+    // thread had remembered a moment before: a thread on
+    // its own comes back to a key every 64 rounds, long
+    // after the key has left the memo. Threads that run one
+    // after another, as they did on a busy host, leave no
+    // hit at all in some of their orders (issue #895).
     let memo = Arc::new(DetectionMemo::<u32>::with_capacity(16));
     let threads: Vec<_> = (0..8u32)
         .map(|t| {
@@ -217,7 +232,13 @@ fn concurrent_lookups_and_results_keep_the_memo_whole() {
                             assert_eq!(found, [n, n + 1]);
                             hits += 1;
                         }
-                        None => memo.put(key(n), &[n, n + 1]),
+                        None => {
+                            memo.put(key(n), &[n, n + 1]);
+                            if let Some(found) = memo.get(&key(n)) {
+                                assert_eq!(found, [n, n + 1]);
+                                hits += 1;
+                            }
+                        }
                     }
                 }
                 hits

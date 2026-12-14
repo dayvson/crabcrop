@@ -23,6 +23,12 @@ The build compiles the C libraries the tree vendors, so it needs a C compiler,
 cmake and make, and nasm on x86_64; see
 [Building from source](docs/deployment.md#building-from-source).
 
+A development build (`cargo build`, `cargo run`, `cargo test`) compiles the
+dependencies with optimization and crabcrop's own code without
+(`[profile.dev.package."*"]` in `Cargo.toml`, issue #895). The first build
+takes a few minutes longer for it, and the tests, which spend most of their
+time in the dependencies' code, run in a little over half the time.
+
 AVIF source decoding is behind the `avif-decode` Cargo feature (off by default).
 Building with it needs dav1d 1.3 or newer reachable through pkg-config: a
 system libdav1d (`libdav1d-dev` on Debian and Ubuntu), or the static dav1d the
@@ -40,7 +46,7 @@ Running the server locally needs only a secret:
 CRABCROP_SECRET="$(openssl rand -hex 16)" cargo run
 ```
 
-That is a development build, which is right for trying a change. To judge speed or take a timing, use `cargo run --release` (issue #890).
+That is a development build, which is right for trying a change. With only its dependencies optimized, it is still much slower than a release build: to judge speed or take a timing, use `cargo run --release` (issue #890).
 
 ## Testing
 

@@ -212,6 +212,11 @@ thread_local! {
     /// what they read.
     static READER_HOLD: std::cell::Cell<(Duration, Duration)> =
         const { std::cell::Cell::new((Duration::ZERO, Duration::ZERO)) };
+
+    /// How many runs this thread has started, so a test can
+    /// count the runs a caller makes: one killed as soon as
+    /// it starts leaves nothing else to count it by.
+    pub(crate) static RUNS_STARTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Stand in for pipe readers the scheduler starves (issue
@@ -330,6 +335,8 @@ fn run_tool_in(command: ToolCommand<'_>, work_dir: &Path) -> Result<ToolRun, Too
         cmd.process_group(0);
     }
     let mut child = cmd.spawn().map_err(ToolError::Spawn)?;
+    #[cfg(test)]
+    RUNS_STARTED.with(|runs| runs.set(runs.get() + 1));
     // A seekable sink is capped with RLIMIT_FSIZE, beside the
     // other kernel caps, so a runaway writer meets a hard stop
     // there as a piped stdout meets the reader's cap.

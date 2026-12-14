@@ -39,6 +39,26 @@ fn until_queued(budget: &DecodeBudget, waits: usize) {
     }
 }
 
+/// Whether `budget` had `waits` waits in line before the thread
+/// of `leaver`, one of them, ended. For a wait that gives up by
+/// itself: [`until_queued`] would go on looking for a line that
+/// had formed and gone.
+fn queued_before_it_left<T>(
+    budget: &DecodeBudget,
+    waits: usize,
+    leaver: &thread::JoinHandle<T>,
+) -> bool {
+    loop {
+        if budget.waiting() >= waits {
+            return true;
+        }
+        if leaver.is_finished() {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn an_account_holds_the_most_a_decode_asked_for_and_gives_it_all_back() {
     let budget = DecodeBudget::new(1000);
@@ -203,27 +223,50 @@ fn bytes_go_to_the_waits_in_the_order_they_asked() {
 fn a_wait_that_leaves_the_line_lets_the_next_one_in() {
     let budget = DecodeBudget::new(100);
     let (release, holding) = holder(&budget, 90);
-    // First in line: a wait that can never fit while the holder
-    // holds, and gives up.
-    let impatient = {
-        let budget = budget.clone();
-        thread::spawn(move || {
-            let _account = budget.open_waiting(None, Duration::from_millis(200));
-            hold_decode(50)
-        })
+    // The test has to see the second wait in line behind the
+    // first before the first gives up, and on a busy host the
+    // first one's 200 ms ran out sooner (issue #895). A round
+    // that did not see the two in line together shows nothing
+    // either way, and is run again with twice the allowance.
+    let mut allowance = Duration::from_millis(200);
+    let (left_at, let_in_at) = loop {
+        // First in line: a wait that can never fit while the
+        // holder holds, and gives up.
+        let impatient = {
+            let budget = budget.clone();
+            thread::spawn(move || {
+                let _account = budget.open_waiting(None, allowance);
+                (hold_decode(50), Instant::now())
+            })
+        };
+        let first = queued_before_it_left(&budget, 1, &impatient);
+        // Second in line: fits beside the holder once it is first.
+        let patient = {
+            let budget = budget.clone();
+            thread::spawn(move || {
+                let _account = budget.open_waiting(None, LONG);
+                (hold_decode(10), Instant::now())
+            })
+        };
+        let both = first && queued_before_it_left(&budget, 2, &impatient);
+        let (gave_up, left_at) = impatient.join().unwrap();
+        assert!(matches!(gave_up, Err(EngineError::Busy)), "{gave_up:?}");
+        let (let_in, let_in_at) = patient.join().unwrap();
+        assert!(let_in.is_ok(), "{let_in:?}");
+        if both {
+            break (left_at, let_in_at);
+        }
+        allowance *= 2;
+        assert!(
+            allowance < LONG / 2,
+            "no wait joined the line behind the first"
+        );
     };
-    until_queued(&budget, 1);
-    // Second in line: fits beside the holder once it is first.
-    let patient = {
-        let budget = budget.clone();
-        thread::spawn(move || {
-            let _account = budget.open_waiting(None, LONG);
-            hold_decode(10)
-        })
-    };
-    until_queued(&budget, 2);
-    assert!(matches!(impatient.join().unwrap(), Err(EngineError::Busy)));
-    assert!(patient.join().unwrap().is_ok());
+    // The second was let in when the first left, not when its
+    // own wait ran out, which would be more than half of `LONG`
+    // later: the first one's allowance is less than that.
+    let after = let_in_at.saturating_duration_since(left_at);
+    assert!(after < LONG / 2, "{after:?}");
     release.send(()).unwrap();
     holding.join().unwrap();
     assert_eq!(budget.in_use(), 0);

@@ -305,3 +305,33 @@ avif-decode = ["image/avif-native"]
 inherits = "release"
 lto = "thin"
 
+# Development builds (`cargo build`, `cargo run` and
+# `cargo test`) compile the dependencies at opt-level 1
+# (issue #895). The library's tests spend most of their
+# time in dependency code, the image codecs included,
+# which was compiled unoptimized like the crate itself;
+# the C libraries that build scripts compile (libjpeg-turbo,
+# libwebp) follow the same level. Measured on 4 cores with
+# CI's settings, each level in a fresh target directory:
+# `cargo test --lib` took 377 s and 352 s at level 0, 202 s
+# and 203 s at level 1, 217 s and 213 s at level 2, and
+# 205 s and 205 s at level 3, and the first build of the
+# tests (`cargo test --workspace --no-run`) took 341 s,
+# 588 s, 733 s and 801 s. Level 1 has the whole gain for
+# the least added build time.
+# The dependencies only: `"*"` names every package outside
+# the workspace, so crabcrop and crabcrop-url stay at
+# opt-level 0 and a rebuild after an edit takes as long as
+# it did. Optimizing the crate too was measured, at level 1
+# with the dependencies at 3: its test binaries built in
+# 433 s instead of 130 s, and the workspace's tests ran in
+# 204 s against 495 s with nothing optimized, 637 s against
+# 624 s for the two steps together. So a full run gains
+# nothing and every rebuild is slower. A server from a
+# development build is still far slower than a release
+# build (issue #890).
+# The release and `dist` profiles are as they were, and the
+# fuzz package, a workspace of its own, reads its profiles
+# from fuzz/Cargo.toml, which sets none.
+[profile.dev.package."*"]
+opt-level = 1

@@ -1125,14 +1125,40 @@ fn a_refusal_or_a_timeout_of_the_stored_run_is_not_run_again() {
         EXTRACT_PNG,
     );
     let (_tool, program) = fake_tool("no-run-past-the-deadline", &script);
-    let extractor = VideoFrameExtractor::new(program, Duration::from_secs(1)).unwrap();
-    let started = Instant::now();
-    let err = extractor
-        .extract_frame(b"video bytes", FrameSelection::Poster)
-        .unwrap_err();
-    assert_eq!(err.to_string(), "video decoder timed out after 1s");
-    assert!(started.elapsed() < Duration::from_secs(10));
-    assert_eq!(extraction_runs(&record).len(), 1);
+    // The runs are counted as this thread starts them. The
+    // test counted the lines the runs record, and on a busy
+    // host the one second, which is the probe's as well, ran
+    // out before the stored run had written its line (issue
+    // #895). Nor could a line show a run started past the
+    // deadline: that one is killed before its script writes
+    // anything. A round in which the probe alone ran shows
+    // nothing either way, and is run again with twice the
+    // time.
+    let runs_started = || crate::toolrun::RUNS_STARTED.with(std::cell::Cell::get);
+    let mut timeout = Duration::from_secs(1);
+    loop {
+        let extractor = VideoFrameExtractor::new(program.clone(), timeout).unwrap();
+        let before = runs_started();
+        let started = Instant::now();
+        let err = extractor
+            .extract_frame(b"video bytes", FrameSelection::Poster)
+            .unwrap_err();
+        let runs = runs_started() - before;
+        assert_eq!(
+            err.to_string(),
+            format!("video decoder timed out after {}s", timeout.as_secs())
+        );
+        assert!(started.elapsed() < timeout + Duration::from_secs(9));
+        if runs > 1 {
+            assert_eq!(runs, 2, "the probe and the stored run");
+            break;
+        }
+        timeout *= 2;
+        assert!(
+            timeout <= Duration::from_secs(8),
+            "the probe never finished in time"
+        );
+    }
 }
 
 #[test]

@@ -4473,6 +4473,8 @@ fn verify_entry_mac(entry_key: &[u8], covered: &[u8], expected: &[u8; 32]) -> bo
 }
 
 pub(crate) fn serialize_entry(key: &str, image: &CachedImage, entry_key: &[u8]) -> Vec<u8> {
+    #[cfg(test)]
+    ENTRIES_SERIALIZED.set(ENTRIES_SERIALIZED.get() + 1);
     let quality = image
         .quality
         .map(|q| q.to_string())
@@ -4514,6 +4516,14 @@ pub(crate) fn serialize_entry(key: &str, image: &CachedImage, entry_key: &[u8]) 
     out.push(b'\n');
     out.extend_from_slice(&body);
     out
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many entries [`serialize_entry`] has serialized on
+    /// this thread, so a test can see which thread serializes
+    /// a write's entry.
+    pub(crate) static ENTRIES_SERIALIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The CRABDISK6 stamp line: `<unix-ms> <writer-hex>`, or
